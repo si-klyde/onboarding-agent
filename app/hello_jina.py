@@ -1,6 +1,9 @@
 import os
 import logging
+import asyncio
+import signal
 from dotenv import load_dotenv
+from telegram import Update
 from telegram.ext import Application, CommandHandler, MessageHandler, filters
 from .openai_client.client import OpenAIClient
 from .telegram_handlers.handlers import TelegramHandlers
@@ -18,6 +21,18 @@ logger = logging.getLogger(__name__)
 
 # Initialize OpenAI client
 openai_client = OpenAIClient(api_key=os.getenv('OPENAI_API_KEY'))
+
+async def shutdown(application: Application):
+    """Handle graceful shutdown of the application."""
+    logger.info("🛑 Initiating graceful shutdown...")
+    try:
+        await application.stop()
+        logger.info("✅ Application stopped successfully")
+    except Exception as e:
+        logger.error(f"❌ Error during shutdown: {e}")
+    finally:
+        await application.shutdown()
+        logger.info("✅ Application shutdown complete")
 
 def main():
     """Start the bot."""
@@ -48,9 +63,16 @@ def main():
         application.add_handler(CommandHandler("help", telegram_handlers.help_command))
         application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, telegram_handlers.handle_message))
 
+        # Set up signal handlers
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            asyncio.get_event_loop().add_signal_handler(
+                sig,
+                lambda s=sig: asyncio.create_task(shutdown(application))
+            )
+
         # Start the Bot
         logger.info("🚀 Bot is starting up...")
-        application.run_polling()
+        application.run_polling(allowed_updates=Update.ALL_TYPES)
         
     except Exception as e:
         logger.error(f"❌ Failed to start bot: {str(e)}")

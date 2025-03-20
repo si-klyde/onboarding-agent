@@ -113,10 +113,14 @@ class TelegramHandlers:
                     if self.db.is_onboarding_complete(conversation.conversation_id):
                         self.db.complete_conversation(conversation.conversation_id)
             
-            # Process message based on intent
+            # Get conversation context for memory requirements
+            conversation_context = self.db.get_conversation_context(conversation.conversation_id)
+            
+            # Process message based on intent and context
             bot_response = await self.openai_client.process_message(
                 user_message,
-                is_onboarding=(intent == "onboarding-related")
+                is_onboarding=(intent == "onboarding-related"),
+                conversation_context=conversation_context
             )
             
             # Store bot's response
