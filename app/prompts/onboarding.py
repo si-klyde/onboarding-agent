@@ -1,10 +1,10 @@
 ONBOARDING_PROMPTS = {
-    "full_name": {
-        "question": "What is your full name?",
+    "name": {
+        "question": "What is your name?",
         "why": "Simple and direct; helps personalize the experience."
     },
     
-    "tell_story": {
+    "story": {
         "question": "Share a brief overview of your background or journey. What experiences have brought you here?",
         "why": "Provides a more inviting and descriptive prompt, encouraging users to share context about their personal or professional journey."
     },
@@ -29,7 +29,7 @@ ONBOARDING_PROMPTS = {
         "why": "Frames the question constructively to help identify areas where support is needed."
     },
     
-    "growgami_help": {
+    "how_growgami_help": {
         "question": "How do you envision Growgami supporting you in achieving your goals or overcoming challenges?",
         "why": "Invites users to articulate their expectations and needs, making it easier to tailor support or services."
     },

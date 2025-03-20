@@ -4,6 +4,7 @@ from dotenv import load_dotenv
 from telegram.ext import Application, CommandHandler, MessageHandler, filters
 from .openai_client.client import OpenAIClient
 from .telegram_handlers.handlers import TelegramHandlers
+from .database.models import init_db, create_database
 
 # Load environment variables
 load_dotenv()
@@ -18,12 +19,15 @@ logger = logging.getLogger(__name__)
 # Initialize OpenAI client
 openai_client = OpenAIClient(api_key=os.getenv('OPENAI_API_KEY'))
 
-# Initialize Telegram handlers
-telegram_handlers = TelegramHandlers(openai_client)
-
 def main():
     """Start the bot."""
     try:
+        # Initialize database
+        logger.info("🗄️ Initializing database...")
+        create_database()  # Create database if it doesn't exist
+        init_db()  # Create tables if they don't exist
+        logger.info("✅ Database initialized successfully")
+
         # Get and verify Telegram token
         token = os.getenv('TELEGRAM_BOT_TOKEN')
         if not token:
@@ -31,6 +35,9 @@ def main():
             raise ValueError("TELEGRAM_BOT_TOKEN is required")
 
         logger.info(f"🔑 Using Telegram token: {token[:5]}...{token[-5:]}")
+        
+        # Initialize Telegram handlers
+        telegram_handlers = TelegramHandlers(openai_client)
         
         # Create the Application and pass it your bot's token
         logger.info("🔄 Initializing Telegram bot...")
