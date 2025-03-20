@@ -2,7 +2,8 @@ import logging
 from datetime import datetime, timedelta
 from sqlalchemy.orm import Session
 from sqlalchemy import and_, desc
-from typing import Optional, List, Dict, Any
+from typing import Optional, List, Dict, Any, Tuple
+from sqlalchemy.sql import func
 
 from .models import User, Conversation, Message, ConversationState
 from ..prompts.onboarding import ONBOARDING_PROMPTS
@@ -134,4 +135,127 @@ class DatabaseClient:
         user = self.session.query(User).filter(User.telegram_id == user_id).first()
         if user:
             user.last_active_at = datetime.utcnow()
-            self.session.commit() 
+            self.session.commit()
+
+    def get_conversation_context(self, conversation_id: int, message_limit: int = 10) -> Dict[str, Any]:
+        """Get full conversation context including user, progress, and recent messages"""
+        conversation = self.session.query(Conversation).filter(
+            Conversation.conversation_id == conversation_id
+        ).first()
+        
+        if not conversation:
+            return {}
+        
+        # Get recent messages
+        messages = self.get_conversation_history(conversation_id, message_limit)
+        
+        # Get user info
+        user = self.session.query(User).filter(User.telegram_id == conversation.user_id).first()
+        
+        return {
+            "conversation_id": conversation_id,
+            "state": conversation.state.value,
+            "created_at": conversation.created_at,
+            "updated_at": conversation.updated_at,
+            "onboarding_progress": conversation.onboarding_progress,
+            "user": {
+                "telegram_id": user.telegram_id,
+                "name": user.name,
+                "username": user.username
+            } if user else None,
+            "recent_messages": [
+                {
+                    "message_id": msg.message_id,
+                    "sender": msg.sender,
+                    "content": msg.content,
+                    "timestamp": msg.timestamp,
+                    "order_index": msg.order_index
+                }
+                for msg in messages
+            ]
+        }
+
+    def update_conversation_state(self, conversation_id: int, state: ConversationState) -> Conversation:
+        """Update the state of a conversation"""
+        conversation = self.session.query(Conversation).filter(
+            Conversation.conversation_id == conversation_id
+        ).first()
+        
+        if conversation:
+            conversation.state = state
+            conversation.updated_at = datetime.utcnow()
+            self.session.commit()
+            logger.info(f"Updated conversation {conversation_id} state to {state.value}")
+        
+        return conversation
+
+    def get_onboarding_progress(self, conversation_id: int) -> Dict[str, Any]:
+        """Get the current onboarding progress with field descriptions"""
+        conversation = self.session.query(Conversation).filter(
+            Conversation.conversation_id == conversation_id
+        ).first()
+        
+        if not conversation:
+            return {}
+        
+        progress = conversation.onboarding_progress
+        return {
+            field: {
+                "value": progress.get(field),
+                "question": prompt_data["question"],
+                "optional": prompt_data.get("optional", False)
+            }
+            for field, prompt_data in ONBOARDING_PROMPTS.items()
+        }
+
+    def is_onboarding_complete(self, conversation_id: int) -> bool:
+        """Check if all required onboarding fields are filled"""
+        progress = self.get_onboarding_progress(conversation_id)
+        return all(
+            field_data["value"] is not None or field_data["optional"]
+            for field_data in progress.values()
+        )
+
+    def get_conversation_stats(self, conversation_id: int) -> Dict[str, Any]:
+        """Get statistics about the conversation"""
+        conversation = self.session.query(Conversation).filter(
+            Conversation.conversation_id == conversation_id
+        ).first()
+        
+        if not conversation:
+            return {}
+        
+        # Get message counts by sender
+        message_counts = self.session.query(
+            Message.sender,
+            func.count(Message.message_id)
+        ).filter(
+            Message.conversation_id == conversation_id
+        ).group_by(Message.sender).all()
+        
+        # Get conversation duration
+        duration = conversation.updated_at - conversation.created_at
+        
+        return {
+            "total_messages": sum(count for _, count in message_counts),
+            "message_counts": dict(message_counts),
+            "duration_minutes": duration.total_seconds() / 60,
+            "state": conversation.state.value,
+            "onboarding_complete": self.is_onboarding_complete(conversation_id)
+        }
+
+    def complete_conversation(self, conversation_id: int) -> Conversation:
+        """Mark a conversation as complete and archive it"""
+        conversation = self.session.query(Conversation).filter(
+            Conversation.conversation_id == conversation_id
+        ).first()
+        
+        if conversation and self.is_onboarding_complete(conversation_id):
+            conversation.state = ConversationState.COMPLETED
+            conversation.updated_at = datetime.utcnow()
+            self.session.commit()
+            logger.info(f"Marked conversation {conversation_id} as completed")
+        else:
+            logger.warning(f"Could not complete conversation {conversation_id} - incomplete onboarding")
+        
+        return conversation 
