@@ -11,16 +11,21 @@ class OpenAIClient:
         self.client = OpenAI(api_key=api_key)
         self.model = "gpt-4o-mini"
 
-    async def detect_intent(self, message: str) -> str:
+    async def detect_intent(self, message: str, conversation_history: list[str] = None) -> str:
         """Detect if the message is onboarding-related or casual conversation."""
         try:
             logger.info(f"🤔 Analyzing message intent: '{message}'")
+            
+            # Build context from conversation history
+            context = ""
+            if conversation_history:
+                context = "Previous conversation:\n" + "\n".join(conversation_history) + "\n\n"
             
             response = self.client.chat.completions.create(
                 model=self.model,
                 messages=[
                     {"role": "system", "content": SYSTEM_PROMPTS["intent_detection"]},
-                    {"role": "user", "content": message}
+                    {"role": "user", "content": f"{context}Current message: {message}"}
                 ],
                 max_tokens=50
             )
@@ -57,44 +62,37 @@ class OpenAIClient:
             logger.error(f"Error in memory requirement detection: {e}")
             return ["short_term"]  # Default to short-term memory on error
 
-    async def process_message(self, message: str, is_onboarding: bool = False, conversation_context: Optional[Dict] = None) -> str:
+    async def process_message(self, message: str, is_onboarding: bool = False, conversation_context: Optional[Dict] = None, conversation_history: list[str] = None) -> str:
         """Process a message and return a response."""
         try:
-            # Detect primary intent
-            intent = await self.detect_intent(message)
-            logger.info(f"📊 Primary Intent Detection: '{message}' → {intent}")
-            logger.info(f"💭 Reasoning: {intent}")
-
-            # Determine context based on intent
-            context = "onboarding-related" if is_onboarding else "casual"
-            logger.info(f"🔄 Processing {context} message")
-
-            # Analyze memory requirements
-            memory_types = await self.detect_memory_requirements(message, is_onboarding)
-            logger.info(f"📚 Memory Requirements: '{message}' → {memory_types}")
-            logger.info(f"💭 Reasoning: {','.join(memory_types)}")
-
             # Build context prompt based on memory requirements
             context_prompt = SYSTEM_PROMPTS["default"] + "\n\n"
             
+            # Add conversation history if available
+            if conversation_history:
+                context_prompt += "Previous conversation:\n" + "\n".join(conversation_history) + "\n\n"
+            
             if is_onboarding and conversation_context:
                 current_field = conversation_context.get('current_field')
-                next_prompt = get_next_prompt(current_field)
-                if next_prompt:
-                    context_prompt += f"Current onboarding question: {next_prompt['question']}\n"
-                    context_prompt += f"Purpose: {next_prompt['why']}\n\n"
+                if current_field:
+                    # If we have a current field, we're in the middle of onboarding
+                    next_prompt = get_next_prompt(current_field)
+                    if next_prompt:
+                        context_prompt += f"Current onboarding question: {next_prompt['question']}\n"
+                        context_prompt += f"Purpose: {next_prompt['why']}\n\n"
+                else:
+                    # If no current field, we're starting onboarding
+                    first_prompt = get_next_prompt(None)
+                    if first_prompt:
+                        context_prompt += f"Let's start with: {first_prompt['question']}\n"
+                        context_prompt += f"Purpose: {first_prompt['why']}\n\n"
             
-            if 'long_term' in memory_types and conversation_context:
+            if conversation_context:
                 if conversation_context.get('user_name'):
                     context_prompt += f"The user's name is {conversation_context['user_name']}. "
                 if conversation_context.get('onboarding_progress'):
                     context_prompt += f"The user's onboarding progress: {conversation_context['onboarding_progress']}. "
             
-            if 'short_term' in memory_types and conversation_context and conversation_context.get('recent_messages'):
-                context_prompt += "Recent conversation context:\n"
-                for msg in conversation_context['recent_messages'][-3:]:  # Last 3 messages
-                    context_prompt += f"- {msg}\n"
-
             # Add the current message
             context_prompt += f"\nUser message: {message}"
 

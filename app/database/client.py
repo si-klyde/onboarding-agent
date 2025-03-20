@@ -80,8 +80,35 @@ class DatabaseClient:
         ).first()
         
         if conversation:
-            progress = conversation.onboarding_progress
+            progress = conversation.onboarding_progress or {}
+            
+            # Update the field value
             progress[field] = value
+            
+            # Find the next unanswered required field
+            sequence = list(ONBOARDING_PROMPTS.keys())
+            current_index = sequence.index(field)
+            
+            # Look for the next unanswered required field
+            next_field = None
+            for next_field_name in sequence[current_index + 1:]:
+                if not progress.get(next_field_name) and not ONBOARDING_PROMPTS[next_field_name].get("optional", False):
+                    next_field = next_field_name
+                    break
+            
+            # If no next field found, look from the beginning
+            if not next_field:
+                for field_name in sequence:
+                    if not progress.get(field_name) and not ONBOARDING_PROMPTS[field_name].get("optional", False):
+                        next_field = field_name
+                        break
+            
+            # Update current_question to the next field's question
+            if next_field:
+                progress["current_question"] = ONBOARDING_PROMPTS[next_field]["question"]
+            else:
+                progress["current_question"] = None
+            
             conversation.onboarding_progress = progress
             self.session.commit()
             logger.info(f"Updated {field} for conversation {conversation_id}")
@@ -98,6 +125,21 @@ class DatabaseClient:
             return ONBOARDING_PROMPTS["name"]["question"]
         
         progress = conversation.onboarding_progress
+        current_field = progress.get("current_question")
+        
+        # If we have a current field, get the next one in sequence
+        if current_field:
+            for field, prompt_data in ONBOARDING_PROMPTS.items():
+                if field == current_field:
+                    # Find the next unanswered required field
+                    sequence = list(ONBOARDING_PROMPTS.keys())
+                    current_index = sequence.index(field)
+                    for next_field in sequence[current_index + 1:]:
+                        if not progress.get(next_field) and not ONBOARDING_PROMPTS[next_field].get("optional", False):
+                            return ONBOARDING_PROMPTS[next_field]["question"]
+                    break
+        
+        # If no current field or we've reached the end, start from the first unanswered required field
         for field, prompt_data in ONBOARDING_PROMPTS.items():
             if not progress.get(field) and not prompt_data.get("optional", False):
                 return prompt_data["question"]

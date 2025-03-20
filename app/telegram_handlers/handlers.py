@@ -80,53 +80,62 @@ class TelegramHandlers:
                 username=user.username,
                 name=user.first_name
             )
-            conversation = self.db.get_or_create_conversation(str(user.id))
+            conversation = self.db.get_or_create_conversation(db_user.telegram_id)
+            
+            # Get conversation context first to determine current state
+            conversation_context = self.db.get_conversation_context(conversation.conversation_id)
+            current_question = conversation_context.get("onboarding_progress", {}).get("current_question")
             
             # Store user's message
             self.db.add_message(
                 conversation_id=conversation.conversation_id,
-                user_id=str(user.id),
+                user_id=db_user.telegram_id,
                 sender="user",
                 content=user_message
             )
             
-            # Detect intent
-            intent = await self.openai_client.detect_intent(user_message)
+            # Get conversation history for context
+            conversation_history = self.db.get_conversation_history(conversation.conversation_id, limit=10)
+            formatted_history = []
+            for msg in reversed(conversation_history):  # Oldest to newest
+                formatted_history.append(f"{msg.sender}: {msg.content}")
             
-            # If this is an onboarding-related message, try to extract the answer
-            if intent == "onboarding-related":
-                # Get current onboarding question
-                next_question = self.db.get_next_onboarding_prompt(conversation.conversation_id)
-                if next_question:
-                    # Find which field this question corresponds to
-                    for field, prompt_data in ONBOARDING_PROMPTS.items():
-                        if prompt_data["question"] == next_question:
-                            # Update onboarding progress
-                            self.db.update_onboarding_progress(
-                                conversation_id=conversation.conversation_id,
-                                field=field,
-                                value=user_message
-                            )
-                            break
-                    
-                    # Check if onboarding is complete
-                    if self.db.is_onboarding_complete(conversation.conversation_id):
-                        self.db.complete_conversation(conversation.conversation_id)
+            # Detect intent using conversation history
+            intent = await self.openai_client.detect_intent(
+                message=user_message,
+                conversation_history=formatted_history
+            )
             
-            # Get conversation context for memory requirements
-            conversation_context = self.db.get_conversation_context(conversation.conversation_id)
+            # If we have a current question or the intent is onboarding-related, process as onboarding
+            if current_question or intent == "onboarding-related":
+                # Find which field this question corresponds to
+                for field, prompt_data in ONBOARDING_PROMPTS.items():
+                    if prompt_data["question"] == current_question:
+                        # Update onboarding progress
+                        self.db.update_onboarding_progress(
+                            conversation_id=conversation.conversation_id,
+                            field=field,
+                            value=user_message
+                        )
+                        logger.info(f"Updated {field} for conversation {conversation.conversation_id}")
+                        break
+                
+                # Check if onboarding is complete
+                if self.db.is_onboarding_complete(conversation.conversation_id):
+                    self.db.complete_conversation(conversation.conversation_id)
             
-            # Process message based on intent and context
+            # Process message based on context and intent
             bot_response = await self.openai_client.process_message(
                 user_message,
-                is_onboarding=(intent == "onboarding-related"),
-                conversation_context=conversation_context
+                is_onboarding=bool(current_question) or intent == "onboarding-related",
+                conversation_context=conversation_context,
+                conversation_history=formatted_history
             )
             
             # Store bot's response
             self.db.add_message(
                 conversation_id=conversation.conversation_id,
-                user_id=str(user.id),
+                user_id=db_user.telegram_id,
                 sender="bot",
                 content=bot_response
             )
@@ -135,11 +144,28 @@ class TelegramHandlers:
             await update.message.reply_text(bot_response)
             
             # Update user's last active time
-            self.db.update_user_last_active(str(user.id))
+            self.db.update_user_last_active(db_user.telegram_id)
             
         except Exception as e:
             logger.error(f"❌ Error processing message: {e}")
-            await update.message.reply_text(
-                "I apologize, but I encountered an error processing your message. "
-                "Please try again later."
-            ) 
+            # Get the current conversation state
+            conversation = self.db.get_user_active_conversation(db_user.telegram_id)
+            if conversation:
+                # Get the current onboarding progress
+                progress = self.db.get_onboarding_progress(conversation.conversation_id)
+                next_question = self.db.get_next_onboarding_prompt(conversation.conversation_id)
+                
+                # If we have a next question, continue from there
+                if next_question:
+                    await update.message.reply_text(
+                        f"I apologize for the temporary error. Let's continue from where we left off.\n\n{next_question}"
+                    )
+                else:
+                    await update.message.reply_text(
+                        "I apologize for the temporary error. Please try sending your message again."
+                    )
+            else:
+                await update.message.reply_text(
+                    "I apologize, but I encountered an error processing your message. "
+                    "Please try again later."
+                ) 
