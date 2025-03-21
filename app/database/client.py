@@ -27,6 +27,10 @@ class DatabaseClient:
             self.session.add(user)
             self.session.commit()
             logger.info(f"Created new user: {telegram_id}")
+        elif name:  # Update name if provided
+            user.name = name
+            self.session.commit()
+            logger.info(f"Updated name for user {telegram_id}: {name}")
         
         return user
 
@@ -75,15 +79,22 @@ class DatabaseClient:
 
     def update_onboarding_progress(self, conversation_id: int, field: str, value: str) -> Conversation:
         """Update a specific field in onboarding progress"""
-        conversation = self.session.query(Conversation).filter(
-            Conversation.conversation_id == conversation_id
-        ).first()
-        
-        if conversation:
-            progress = conversation.onboarding_progress or {}
+        try:
+            conversation = self.session.query(Conversation).filter(
+                Conversation.conversation_id == conversation_id
+            ).first()
             
-            # Update the field value
-            progress[field] = value
+            if not conversation:
+                logger.error(f"No conversation found with ID {conversation_id}")
+                return None
+            
+            # Get existing progress or initialize with default values
+            progress = dict(conversation.onboarding_progress or {})
+            
+            # Explicitly update the field value
+            if field in ONBOARDING_PROMPTS:
+                progress[field] = value
+                logger.info(f"Setting {field}={value} for conversation {conversation_id}")
             
             # Find the next unanswered required field
             sequence = list(ONBOARDING_PROMPTS.keys())
@@ -103,48 +114,76 @@ class DatabaseClient:
                         next_field = field_name
                         break
             
-            # Update current_question to the next field's question
+            # Update current_field to the next field
             if next_field:
-                progress["current_question"] = ONBOARDING_PROMPTS[next_field]["question"]
+                progress["current_field"] = next_field
+                logger.info(f"Next field set to {next_field} for conversation {conversation_id}")
             else:
-                progress["current_question"] = None
+                progress["current_field"] = None
+                logger.info(f"No next field available for conversation {conversation_id}")
             
+            # Update completion status
+            progress["completion_status"] = {
+                field_name: bool(progress.get(field_name)) 
+                for field_name in ONBOARDING_PROMPTS.keys()
+            }
+            
+            # Ensure all fields exist in the progress dict
+            for field_name in ONBOARDING_PROMPTS.keys():
+                if field_name not in progress:
+                    progress[field_name] = None
+            
+            # Add required metadata fields if they don't exist
+            if "is_interrupted" not in progress:
+                progress["is_interrupted"] = False
+            if "last_onboarding_field" not in progress:
+                progress["last_onboarding_field"] = None
+            
+            # Explicitly update the conversation's onboarding_progress
             conversation.onboarding_progress = progress
+            self.session.flush()  # Ensure the changes are pushed to the session
             self.session.commit()
-            logger.info(f"Updated {field} for conversation {conversation_id}")
-        
-        return conversation
+            
+            # Verify the update
+            self.session.refresh(conversation)
+            logger.info(f"Successfully updated onboarding progress for conversation {conversation_id}. New progress: {conversation.onboarding_progress}")
+            return conversation
+            
+        except Exception as e:
+            logger.error(f"Error updating onboarding progress: {str(e)}")
+            self.session.rollback()
+            return None
 
     def get_next_onboarding_prompt(self, conversation_id: int) -> Optional[str]:
         """Get the next unanswered onboarding prompt"""
-        conversation = self.session.query(Conversation).filter(
-            Conversation.conversation_id == conversation_id
-        ).first()
-        
-        if not conversation:
-            return ONBOARDING_PROMPTS["name"]["question"]
-        
-        progress = conversation.onboarding_progress
-        current_field = progress.get("current_question")
-        
-        # If we have a current field, get the next one in sequence
-        if current_field:
+        try:
+            conversation = self.session.query(Conversation).filter(
+                Conversation.conversation_id == conversation_id
+            ).first()
+            
+            if not conversation:
+                logger.info("No conversation found, returning first prompt")
+                return ONBOARDING_PROMPTS["name"]["question"]
+            
+            progress = conversation.onboarding_progress
+            current_field = progress.get("current_field")
+            
+            # If we have a current field, return its question
+            if current_field and current_field in ONBOARDING_PROMPTS:
+                return ONBOARDING_PROMPTS[current_field]["question"]
+            
+            # If no current field, find the first unanswered required field
             for field, prompt_data in ONBOARDING_PROMPTS.items():
-                if field == current_field:
-                    # Find the next unanswered required field
-                    sequence = list(ONBOARDING_PROMPTS.keys())
-                    current_index = sequence.index(field)
-                    for next_field in sequence[current_index + 1:]:
-                        if not progress.get(next_field) and not ONBOARDING_PROMPTS[next_field].get("optional", False):
-                            return ONBOARDING_PROMPTS[next_field]["question"]
-                    break
-        
-        # If no current field or we've reached the end, start from the first unanswered required field
-        for field, prompt_data in ONBOARDING_PROMPTS.items():
-            if not progress.get(field) and not prompt_data.get("optional", False):
-                return prompt_data["question"]
-        
-        return None
+                if not progress.get(field) and not prompt_data.get("optional", False):
+                    logger.info(f"Found next unanswered field: {field}")
+                    return prompt_data["question"]
+            
+            logger.info("No more unanswered required fields found")
+            return None
+            
+        except Exception as e:
+            logger.error(f"Error getting next onboarding prompt: {str(e)}")
+            return None
 
     def archive_old_conversations(self, minutes: int = 180):
         """Archive conversations that have been inactive for the specified duration"""
@@ -300,4 +339,34 @@ class DatabaseClient:
         else:
             logger.warning(f"Could not complete conversation {conversation_id} - incomplete onboarding")
         
-        return conversation 
+        return conversation
+
+    def update_interruption_state(self, conversation_id: int, is_interrupted: bool, 
+                                last_onboarding_field: str = None, current_field: str = None) -> Optional[Conversation]:
+        """Update the interruption state of a conversation"""
+        try:
+            conversation = self.session.query(Conversation).filter(
+                Conversation.conversation_id == conversation_id
+            ).first()
+            
+            if conversation:
+                progress = conversation.onboarding_progress
+                progress["is_interrupted"] = is_interrupted
+                
+                if last_onboarding_field is not None:
+                    progress["last_onboarding_field"] = last_onboarding_field
+                
+                if current_field is not None:
+                    progress["current_field"] = current_field
+                    
+                conversation.onboarding_progress = progress
+                self.session.commit()
+                logger.info(f"Updated interruption state for conversation {conversation_id}: interrupted={is_interrupted}")
+                return conversation
+            
+            return None
+            
+        except Exception as e:
+            logger.error(f"Failed to update interruption state: {str(e)}")
+            self.session.rollback()
+            return None 

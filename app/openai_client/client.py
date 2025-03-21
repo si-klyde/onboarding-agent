@@ -2,7 +2,7 @@ import logging
 from openai import OpenAI
 from app.prompts.system import SYSTEM_PROMPTS
 from app.prompts.onboarding import ONBOARDING_PROMPTS, get_next_prompt
-from typing import Optional, Dict
+from typing import Optional, Dict, Tuple
 
 logger = logging.getLogger(__name__)
 
@@ -62,54 +62,103 @@ class OpenAIClient:
             logger.error(f"Error in memory requirement detection: {e}")
             return ["short_term"]  # Default to short-term memory on error
 
-    async def process_message(self, message: str, is_onboarding: bool = False, conversation_context: Optional[Dict] = None, conversation_history: list[str] = None) -> str:
-        """Process a message and return a response."""
+    async def process_message(self, message: str, is_onboarding: bool,
+                            conversation_context: dict, conversation_history: list[str],
+                            should_remind_onboarding: bool = False) -> str:
+        """Process a message with appropriate context"""
         try:
-            # Build context prompt based on memory requirements
+            logger.info(f"Processing message with context: onboarding={is_onboarding}, remind={should_remind_onboarding}")
+            
+            # Build context prompt
             context_prompt = SYSTEM_PROMPTS["default"] + "\n\n"
             
-            # Add conversation history if available
+            # Add conversation history
             if conversation_history:
                 context_prompt += "Previous conversation:\n" + "\n".join(conversation_history) + "\n\n"
             
-            if is_onboarding and conversation_context:
-                current_field = conversation_context.get('current_field')
+            # Add onboarding context if relevant
+            if is_onboarding or should_remind_onboarding:
+                progress = conversation_context.get("onboarding_progress", {})
+                completed_fields = [f for f, v in progress.items() 
+                                 if v and f not in ["current_field", "is_interrupted", "last_onboarding_field", "completion_status"]]
+                current_field = progress.get("current_field")
+                
+                context_prompt += f"Onboarding Progress:\n"
+                context_prompt += f"Completed fields: {', '.join(completed_fields) if completed_fields else 'None'}\n"
                 if current_field:
-                    # If we have a current field, we're in the middle of onboarding
-                    next_prompt = get_next_prompt(current_field)
-                    if next_prompt:
-                        context_prompt += f"Current onboarding question: {next_prompt['question']}\n"
-                        context_prompt += f"Purpose: {next_prompt['why']}\n\n"
-                else:
-                    # If no current field, we're starting onboarding
-                    first_prompt = get_next_prompt(None)
-                    if first_prompt:
-                        context_prompt += f"Let's start with: {first_prompt['question']}\n"
-                        context_prompt += f"Purpose: {first_prompt['why']}\n\n"
+                    context_prompt += f"Current field: {current_field}\n"
+                    if current_field in ONBOARDING_PROMPTS:
+                        context_prompt += f"Current question: {ONBOARDING_PROMPTS[current_field]['question']}\n"
             
-            if conversation_context:
-                if conversation_context.get('user_name'):
-                    context_prompt += f"The user's name is {conversation_context['user_name']}. "
-                if conversation_context.get('onboarding_progress'):
-                    context_prompt += f"The user's onboarding progress: {conversation_context['onboarding_progress']}. "
+            if should_remind_onboarding:
+                context_prompt += "\nNote: User is in the middle of onboarding. After addressing their casual question, " \
+                                "gently remind them about continuing the onboarding process.\n"
             
-            # Add the current message
-            context_prompt += f"\nUser message: {message}"
-
             # Generate response
             response = self.client.chat.completions.create(
                 model=self.model,
                 messages=[
-                    {"role": "system", "content": context_prompt}
+                    {"role": "system", "content": context_prompt},
+                    {"role": "user", "content": message}
                 ],
                 temperature=0.7,
                 max_tokens=150
             )
             
             bot_response = response.choices[0].message.content
-            logger.info(f"🤖 Bot's response: '{bot_response}'")
+            logger.info(f"Generated response: '{bot_response}'")
             return bot_response
-
+            
         except Exception as e:
-            logger.error(f"❌ Error processing message: {str(e)}")
+            logger.error(f"Error processing message: {str(e)}")
             return "I apologize, but I encountered an error processing your message. Could you please try again?"
+
+    async def process_onboarding_response(self, message: str, field: str) -> Tuple[bool, str]:
+        """Process a user's response to an onboarding prompt and extract relevant information.
+        
+        Args:
+            message: The user's message
+            field: The current onboarding field being processed
+            
+        Returns:
+            Tuple[bool, str]: (is_valid, processed_value)
+            - is_valid: Whether the response contains valid information for the field
+            - processed_value: The extracted/processed value for the field
+        """
+        try:
+            logger.info(f"Processing onboarding response for field '{field}': '{message}'")
+            
+            # Build the system prompt based on the field
+            field_prompt = ONBOARDING_PROMPTS[field]
+            system_prompt = (
+                f"You are processing a response to the onboarding question: {field_prompt['question']}\n"
+                f"Extract the relevant information for the '{field}' field.\n"
+                "If the response doesn't contain valid information, return 'INVALID'.\n"
+                "Keep extracted information concise but meaningful.\n"
+                "For name field, extract just the name.\n"
+                "For other fields, extract key points in a clear, concise format."
+            )
+            
+            response = self.client.chat.completions.create(
+                model=self.model,
+                messages=[
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": message}
+                ],
+                temperature=0.3,  # Lower temperature for more focused extraction
+                max_tokens=150
+            )
+            
+            processed_value = response.choices[0].message.content.strip()
+            is_valid = processed_value != "INVALID"
+            
+            if is_valid:
+                logger.info(f"Successfully extracted information for {field}: {processed_value}")
+            else:
+                logger.warning(f"Could not extract valid information for {field} from: {message}")
+            
+            return is_valid, processed_value
+            
+        except Exception as e:
+            logger.error(f"Error processing onboarding response: {str(e)}")
+            return False, "Error processing response"

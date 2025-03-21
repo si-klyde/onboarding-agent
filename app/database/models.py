@@ -1,5 +1,6 @@
 from datetime import datetime
-from sqlalchemy import Column, Integer, String, DateTime, Text, ForeignKey, Enum, create_engine, JSON, text
+from sqlalchemy import Column, Integer, String, DateTime, Text, ForeignKey, Enum, create_engine, text
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import declarative_base, relationship, sessionmaker
 from sqlalchemy.sql import func
 from sqlalchemy.exc import SQLAlchemyError
@@ -118,7 +119,7 @@ class Conversation(Base):
     updated_at = Column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
     
     # JSONB for onboarding progress
-    onboarding_progress = Column(JSON, default=lambda: {
+    onboarding_progress = Column(JSONB, default=lambda: {
         "name": None,
         "story": None,
         "current_situation": None,
@@ -127,7 +128,10 @@ class Conversation(Base):
         "key_challenges": None,
         "how_growgami_help": None,
         "telegram_handle": None,
-        "current_question": "name"
+        "current_field": "name",
+        "is_interrupted": False,
+        "last_onboarding_field": None,
+        "completion_status": {}
     })
     
     # Relationships
