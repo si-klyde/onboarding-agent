@@ -82,11 +82,12 @@ class TelegramHandlers:
             )
             conversation = self.db.get_or_create_conversation(db_user.telegram_id)
             
-            # Get conversation context and current state
+            # Get conversation context and history
             conversation_context = self.db.get_conversation_context(conversation.conversation_id)
-            onboarding_progress = conversation_context.get("onboarding_progress", {})
-            current_field = onboarding_progress.get("current_field")
-            is_interrupted = onboarding_progress.get("is_interrupted", False)
+            conversation_history = self.db.get_conversation_history(conversation.conversation_id, limit=10)
+            formatted_history = []
+            for msg in reversed(conversation_history):  # Oldest to newest
+                formatted_history.append(f"{msg.sender}: {msg.content}")
             
             # Store user's message
             self.db.add_message(
@@ -96,121 +97,45 @@ class TelegramHandlers:
                 content=user_message
             )
             
-            # Get conversation history for context
-            conversation_history = self.db.get_conversation_history(conversation.conversation_id, limit=10)
-            formatted_history = []
-            for msg in reversed(conversation_history):  # Oldest to newest
-                formatted_history.append(f"{msg.sender}: {msg.content}")
-            
-            # Detect intent using conversation history
-            intent = await self.openai_client.detect_intent(
+            # Process message for any onboarding information
+            logger.info("🔍 Processing message for onboarding information...")
+            extracted_info = await self.openai_client.process_onboarding_response(
                 message=user_message,
+                conversation_context=conversation_context
+            )
+            logger.info(f"📝 Extracted information: {extracted_info}")
+            
+            # Update any extracted information
+            if extracted_info:
+                logger.info(f"✏️ Updating onboarding information: {extracted_info}")
+                for field, value in extracted_info.items():
+                    # Special handling for name field
+                    if field == "name":
+                        logger.info(f"👤 Found name field with value: {value}")
+                        db_user = self.db.get_or_create_user(
+                            telegram_id=str(user.id),
+                            username=user.username,
+                            name=value
+                        )
+                        logger.info(f"✅ Updated user {user.id} name to: {value}")
+                    
+                    # Update the field in onboarding progress
+                    logger.info(f"📊 Updating field {field} with value: {value}")
+                    self.db.update_onboarding_progress(
+                        conversation_id=conversation.conversation_id,
+                        field=field,
+                        value=value
+                    )
+            else:
+                logger.info("ℹ️ No information extracted from message")
+            
+            # Generate conversational response
+            bot_response = await self.openai_client.process_message(
+                user_message,
+                is_onboarding=True,  # Always true since we're always gathering info
+                conversation_context=conversation_context,
                 conversation_history=formatted_history
             )
-            logger.info(f"Detected intent: {intent}")
-            
-            # Handle state transitions based on intent and current state
-            if intent == "casual" and current_field:
-                # User is in onboarding but asked something casual
-                if not is_interrupted:
-                    # First interruption - save state and mark as interrupted
-                    self.db.update_interruption_state(
-                        conversation_id=conversation.conversation_id,
-                        is_interrupted=True,
-                        last_onboarding_field=current_field
-                    )
-                    
-                    # Process casual message but remind about onboarding
-                    bot_response = await self.openai_client.process_message(
-                        user_message,
-                        is_onboarding=False,
-                        conversation_context=conversation_context,
-                        conversation_history=formatted_history,
-                        should_remind_onboarding=True
-                    )
-                else:
-                    # Already interrupted, continue casual conversation
-                    bot_response = await self.openai_client.process_message(
-                        user_message,
-                        is_onboarding=False,
-                        conversation_context=conversation_context,
-                        conversation_history=formatted_history
-                    )
-            
-            elif intent == "onboarding-related":
-                if is_interrupted:
-                    # Resume onboarding from last saved field
-                    self.db.update_interruption_state(
-                        conversation_id=conversation.conversation_id,
-                        is_interrupted=False,
-                        current_field=onboarding_progress["last_onboarding_field"]
-                    )
-                    current_field = onboarding_progress["last_onboarding_field"]
-                
-                # Process as onboarding message
-                field = current_field or "name"  # Default to name if no current field
-                if field in ONBOARDING_PROMPTS:
-                    # Process the response and extract relevant information
-                    is_valid, processed_value = await self.openai_client.process_onboarding_response(
-                        message=user_message,
-                        field=field
-                    )
-                    
-                    if not is_valid:
-                        bot_response = (
-                            f"I couldn't quite understand your response for the {field} question. "
-                            f"Could you please provide the information again? "
-                            f"Remember, I'm asking: {ONBOARDING_PROMPTS[field]['question']}"
-                        )
-                    else:
-                        # If this is the name field, update the user's name in the database
-                        if field == "name":
-                            db_user = self.db.get_or_create_user(
-                                telegram_id=str(user.id),
-                                username=user.username,
-                                name=processed_value
-                            )
-                            logger.info(f"Updated user {user.id} name to: {processed_value}")
-                        
-                        # Update onboarding progress with processed value
-                        updated_conv = self.db.update_onboarding_progress(
-                            conversation_id=conversation.conversation_id,
-                            field=field,
-                            value=processed_value
-                        )
-                        
-                        if not updated_conv:
-                            logger.error(f"Failed to update onboarding progress for field {field}")
-                            bot_response = "I apologize, but I encountered an error processing your response. Could you please try again?"
-                        else:
-                            bot_response = await self.openai_client.process_message(
-                                user_message,
-                                is_onboarding=True,
-                                conversation_context=conversation_context,
-                                conversation_history=formatted_history
-                            )
-                            
-                            # Check if onboarding is complete after processing
-                            if self.db.is_onboarding_complete(conversation.conversation_id):
-                                self.db.complete_conversation(conversation.conversation_id)
-                else:
-                    logger.error(f"Invalid field {field} encountered in onboarding")
-                    bot_response = "I apologize, but I encountered an error in the onboarding process. Let's start over."
-                    # Reset to first field
-                    self.db.update_interruption_state(
-                        conversation_id=conversation.conversation_id,
-                        is_interrupted=False,
-                        current_field="name"
-                    )
-            
-            else:
-                # Handle regular casual conversation
-                bot_response = await self.openai_client.process_message(
-                    user_message,
-                    is_onboarding=False,
-                    conversation_context=conversation_context,
-                    conversation_history=formatted_history
-                )
             
             # Store bot's response
             self.db.add_message(
@@ -225,6 +150,10 @@ class TelegramHandlers:
             
             # Update user's last active time
             self.db.update_user_last_active(db_user.telegram_id)
+            
+            # Check if onboarding is complete
+            if self.db.is_onboarding_complete(conversation.conversation_id):
+                self.db.complete_conversation(conversation.conversation_id)
             
         except Exception as e:
             logger.error(f"❌ Error processing message: {e}")

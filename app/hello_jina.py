@@ -7,7 +7,8 @@ from telegram import Update
 from telegram.ext import Application, CommandHandler, MessageHandler, filters
 from .openai_client.client import OpenAIClient
 from .telegram_handlers.handlers import TelegramHandlers
-from .database.models import init_db, create_database
+from .database.client import DatabaseClient
+from .database.models import init_db, create_database, get_db
 
 # Load environment variables
 load_dotenv()
@@ -50,6 +51,12 @@ def main():
             raise ValueError("TELEGRAM_BOT_TOKEN is required")
 
         logger.info(f"🔑 Using Telegram token: {token[:5]}...{token[-5:]}")
+        
+        # Initialize database client and clean up any duplicate conversations
+        session = next(get_db())
+        db_client = DatabaseClient(session)
+        logger.info("🧹 Cleaning up duplicate conversations...")
+        db_client.cleanup_duplicate_conversations()
         
         # Initialize Telegram handlers
         telegram_handlers = TelegramHandlers(openai_client)

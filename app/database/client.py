@@ -4,6 +4,7 @@ from sqlalchemy.orm import Session
 from sqlalchemy import and_, desc
 from typing import Optional, List, Dict, Any, Tuple
 from sqlalchemy.sql import func
+from sqlalchemy.exc import IntegrityError
 
 from .models import User, Conversation, Message, ConversationState
 from ..prompts.onboarding import ONBOARDING_PROMPTS
@@ -35,21 +36,38 @@ class DatabaseClient:
         return user
 
     def get_or_create_conversation(self, user_id: str) -> Conversation:
-        """Get active conversation or create new one for user"""
-        conversation = self.session.query(Conversation).filter(
-            and_(
-                Conversation.user_id == user_id,
-                Conversation.state == ConversationState.ACTIVE
-            )
-        ).first()
-        
-        if not conversation:
+        """Get or create single conversation for user.
+        Each user should have exactly one conversation that gets reused."""
+        try:
+            # Try to get existing conversation
+            conversation = self.session.query(Conversation).filter(
+                Conversation.user_id == user_id
+            ).first()
+            
+            if conversation:
+                # Always ensure conversation is active
+                if conversation.state != ConversationState.ACTIVE:
+                    conversation.state = ConversationState.ACTIVE
+                    conversation.updated_at = func.now()
+                    logger.info(f"Reactivating conversation for user {user_id}")
+                self.session.commit()
+                return conversation
+            
+            # Create first and only conversation for this user
             conversation = Conversation(user_id=user_id)
             self.session.add(conversation)
             self.session.commit()
-            logger.info(f"Created new conversation for user {user_id}")
-        
-        return conversation
+            logger.info(f"Created first conversation for user {user_id}")
+            return conversation
+            
+        except IntegrityError:
+            # In case of race condition where conversation was created between our check and insert
+            self.session.rollback()
+            conversation = self.session.query(Conversation).filter(
+                Conversation.user_id == user_id
+            ).first()
+            logger.info(f"Using existing conversation for user {user_id} after integrity error")
+            return conversation
 
     def add_message(self, conversation_id: int, user_id: str, sender: str, content: str) -> Message:
         """Add a new message to the conversation"""
@@ -71,11 +89,16 @@ class DatabaseClient:
         self.session.commit()
         return message
 
-    def get_conversation_history(self, conversation_id: int, limit: int = 10) -> List[Message]:
-        """Get recent messages from conversation in order"""
-        return self.session.query(Message).filter(
+    def get_conversation_history(self, conversation_id: int, limit: int = None) -> List[Message]:
+        """Get all messages from conversation in order"""
+        query = self.session.query(Message).filter(
             Message.conversation_id == conversation_id
-        ).order_by(Message.order_index.desc()).limit(limit).all()
+        ).order_by(Message.order_index.desc())
+        
+        if limit:
+            query = query.limit(limit)
+            
+        return query.all()
 
     def update_onboarding_progress(self, conversation_id: int, field: str, value: str) -> Conversation:
         """Update a specific field in onboarding progress"""
@@ -218,8 +241,8 @@ class DatabaseClient:
             user.last_active_at = datetime.utcnow()
             self.session.commit()
 
-    def get_conversation_context(self, conversation_id: int, message_limit: int = 10) -> Dict[str, Any]:
-        """Get full conversation context including user, progress, and recent messages"""
+    def get_conversation_context(self, conversation_id: int, message_limit: int = None) -> Dict[str, Any]:
+        """Get full conversation context including user, progress, and all messages"""
         conversation = self.session.query(Conversation).filter(
             Conversation.conversation_id == conversation_id
         ).first()
@@ -227,7 +250,7 @@ class DatabaseClient:
         if not conversation:
             return {}
         
-        # Get recent messages
+        # Get all messages from current conversation
         messages = self.get_conversation_history(conversation_id, message_limit)
         
         # Get user info
@@ -326,18 +349,24 @@ class DatabaseClient:
         }
 
     def complete_conversation(self, conversation_id: int) -> Conversation:
-        """Mark a conversation as complete and archive it"""
+        """Mark onboarding as complete but keep conversation active"""
         conversation = self.session.query(Conversation).filter(
             Conversation.conversation_id == conversation_id
         ).first()
         
         if conversation and self.is_onboarding_complete(conversation_id):
-            conversation.state = ConversationState.COMPLETED
-            conversation.updated_at = datetime.utcnow()
+            # Update onboarding progress to reflect completion
+            progress = dict(conversation.onboarding_progress)
+            progress["completion_status"] = {
+                field: True for field in progress.keys() 
+                if field not in ["current_field", "is_interrupted", "last_onboarding_field", "completion_status"]
+            }
+            conversation.onboarding_progress = progress
+            conversation.updated_at = func.now()
             self.session.commit()
-            logger.info(f"Marked conversation {conversation_id} as completed")
+            logger.info(f"Marked onboarding as complete for conversation {conversation_id}")
         else:
-            logger.warning(f"Could not complete conversation {conversation_id} - incomplete onboarding")
+            logger.warning(f"Could not mark conversation {conversation_id} as complete - incomplete onboarding")
         
         return conversation
 
@@ -369,4 +398,36 @@ class DatabaseClient:
         except Exception as e:
             logger.error(f"Failed to update interruption state: {str(e)}")
             self.session.rollback()
-            return None 
+            return None
+
+    def cleanup_duplicate_conversations(self):
+        """Clean up duplicate conversations, ensuring only one conversation per user exists."""
+        try:
+            # Get all users with conversations
+            users = self.session.query(Conversation.user_id).distinct().all()
+            
+            for (user_id,) in users:
+                # Get all conversations for this user
+                conversations = self.session.query(Conversation).filter(
+                    Conversation.user_id == user_id
+                ).order_by(Conversation.updated_at.desc()).all()
+                
+                if len(conversations) > 1:
+                    # Keep the most recent conversation
+                    most_recent = conversations[0]
+                    
+                    # Delete all other conversations
+                    for conv in conversations[1:]:
+                        logger.info(f"Removing duplicate conversation {conv.conversation_id} for user {user_id}")
+                        self.session.delete(conv)
+                    
+                    # Ensure the kept conversation is active
+                    most_recent.state = ConversationState.ACTIVE
+                    most_recent.updated_at = func.now()
+            
+            self.session.commit()
+            logger.info("Completed cleanup of duplicate conversations")
+            
+        except Exception as e:
+            logger.error(f"Error cleaning up duplicate conversations: {str(e)}")
+            self.session.rollback() 
