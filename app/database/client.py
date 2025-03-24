@@ -7,7 +7,15 @@ from sqlalchemy.sql import func
 from sqlalchemy.exc import IntegrityError
 
 from .models import User, Conversation, Message, ConversationState
-from ..prompts.onboarding import ONBOARDING_PROMPTS
+from ..prompts.onboarding import (
+    ONBOARDING_FIELDS,
+    ONBOARDING_SEQUENCE,
+    get_field,
+    get_next_field,
+    get_required_fields,
+    get_array_fields,
+    get_single_fields
+)
 
 logger = logging.getLogger(__name__)
 
@@ -114,30 +122,54 @@ class DatabaseClient:
             # Get existing progress or initialize with default values
             progress = dict(conversation.onboarding_progress or {})
             
-            # Explicitly update the field value
-            if field in ONBOARDING_PROMPTS:
-                progress[field] = value
+            # Get field configuration
+            field_config = get_field(field)
+            if not field_config:
+                logger.error(f"Invalid field: {field}")
+                return None
+            
+            # Ensure all fields exist with proper types
+            for field_name in get_array_fields():
+                if field_name not in progress or progress[field_name] is None:
+                    progress[field_name] = []
+                elif isinstance(progress[field_name], str):  # Handle migration from old format
+                    progress[field_name] = [progress[field_name]]
+                elif not isinstance(progress[field_name], list):
+                    progress[field_name] = []
+            
+            for field_name in get_single_fields():
+                if field_name not in progress:
+                    progress[field_name] = None
+            
+            # Clean and validate the new value
+            if field_config["is_array"]:
+                # Handle both string and list inputs
+                values_to_add = [value] if isinstance(value, str) else value
+                
+                for val in values_to_add:
+                    cleaned_value = val.strip() if val else val
+                    if cleaned_value:
+                        # Check for semantic duplicates (case insensitive and similar text)
+                        value_lower = cleaned_value.lower()
+                        is_duplicate = any(
+                            existing.lower() == value_lower or
+                            value_lower in existing.lower() or
+                            existing.lower() in value_lower
+                            for existing in progress[field]
+                        )
+                        
+                        if not is_duplicate:
+                            progress[field].append(cleaned_value)
+                            logger.info(f"Added new value to {field} array for conversation {conversation_id}: {cleaned_value}")
+                        else:
+                            logger.info(f"Skipped duplicate value for {field}: {cleaned_value}")
+            else:
+                # Single value fields
+                progress[field] = value.strip() if value else value
                 logger.info(f"Setting {field}={value} for conversation {conversation_id}")
             
-            # Find the next unanswered required field
-            sequence = list(ONBOARDING_PROMPTS.keys())
-            current_index = sequence.index(field)
-            
-            # Look for the next unanswered required field
-            next_field = None
-            for next_field_name in sequence[current_index + 1:]:
-                if not progress.get(next_field_name) and not ONBOARDING_PROMPTS[next_field_name].get("optional", False):
-                    next_field = next_field_name
-                    break
-            
-            # If no next field found, look from the beginning
-            if not next_field:
-                for field_name in sequence:
-                    if not progress.get(field_name) and not ONBOARDING_PROMPTS[field_name].get("optional", False):
-                        next_field = field_name
-                        break
-            
             # Update current_field to the next field
+            next_field = get_next_field(field)
             if next_field:
                 progress["current_field"] = next_field
                 logger.info(f"Next field set to {next_field} for conversation {conversation_id}")
@@ -147,14 +179,10 @@ class DatabaseClient:
             
             # Update completion status
             progress["completion_status"] = {
-                field_name: bool(progress.get(field_name)) 
-                for field_name in ONBOARDING_PROMPTS.keys()
+                field_name: bool(progress.get(field_name)) if not get_field(field_name)["is_array"]
+                else bool(progress.get(field_name) and len(progress[field_name]) > 0)
+                for field_name in ONBOARDING_FIELDS.keys()
             }
-            
-            # Ensure all fields exist in the progress dict
-            for field_name in ONBOARDING_PROMPTS.keys():
-                if field_name not in progress:
-                    progress[field_name] = None
             
             # Add required metadata fields if they don't exist
             if "is_interrupted" not in progress:
@@ -186,20 +214,29 @@ class DatabaseClient:
             
             if not conversation:
                 logger.info("No conversation found, returning first prompt")
-                return ONBOARDING_PROMPTS["name"]["question"]
+                return get_field(ONBOARDING_SEQUENCE[0])["question"]
             
             progress = conversation.onboarding_progress
             current_field = progress.get("current_field")
             
             # If we have a current field, return its question
-            if current_field and current_field in ONBOARDING_PROMPTS:
-                return ONBOARDING_PROMPTS[current_field]["question"]
+            if current_field:
+                field_config = get_field(current_field)
+                if field_config:
+                    return field_config["question"]
             
             # If no current field, find the first unanswered required field
-            for field, prompt_data in ONBOARDING_PROMPTS.items():
-                if not progress.get(field) and not prompt_data.get("optional", False):
-                    logger.info(f"Found next unanswered field: {field}")
-                    return prompt_data["question"]
+            for field_name in ONBOARDING_SEQUENCE:
+                field_config = get_field(field_name)
+                if not field_config["optional"]:
+                    if field_config["is_array"]:
+                        if not progress.get(field_name) or len(progress[field_name]) == 0:
+                            logger.info(f"Found next unanswered field: {field_name}")
+                            return field_config["question"]
+                    else:
+                        if not progress.get(field_name):
+                            logger.info(f"Found next unanswered field: {field_name}")
+                            return field_config["question"]
             
             logger.info("No more unanswered required fields found")
             return None
@@ -306,10 +343,10 @@ class DatabaseClient:
         return {
             field: {
                 "value": progress.get(field),
-                "question": prompt_data["question"],
-                "optional": prompt_data.get("optional", False)
+                "question": get_field(field)["question"],
+                "optional": get_field(field)["optional"]
             }
-            for field, prompt_data in ONBOARDING_PROMPTS.items()
+            for field in ONBOARDING_FIELDS.keys()
         }
 
     def is_onboarding_complete(self, conversation_id: int) -> bool:

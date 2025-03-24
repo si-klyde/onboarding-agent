@@ -1,8 +1,18 @@
 import logging
 from openai import OpenAI
 from app.prompts.system import SYSTEM_PROMPTS
-from app.prompts.onboarding import ONBOARDING_PROMPTS, get_next_prompt
+from app.prompts.onboarding import (
+    ONBOARDING_FIELDS,
+    ONBOARDING_SEQUENCE,
+    get_field,
+    get_required_fields,
+    get_array_fields,
+    get_single_fields
+)
+from app.prompts.extraction import EXTRACTION_PROMPTS
+from app.prompts.context import CONTEXT_PROMPTS
 from typing import Optional, Dict, Tuple
+import json
 
 logger = logging.getLogger(__name__)
 
@@ -129,8 +139,8 @@ class OpenAIClient:
             progress = conversation_context.get("onboarding_progress", {})
             completed_fields = [f for f, v in progress.items() 
                              if v and f not in ["current_field", "is_interrupted", "last_onboarding_field", "completion_status"]]
-            missing_fields = [f for f in ONBOARDING_PROMPTS.keys() 
-                            if f not in completed_fields and not ONBOARDING_PROMPTS[f].get("optional", False)]
+            missing_fields = [f for f in ONBOARDING_SEQUENCE 
+                            if f not in completed_fields and not get_field(f)["optional"]]
             
             context_prompt += f"\nInformation gathered so far:\n"
             for field in completed_fields:
@@ -139,7 +149,8 @@ class OpenAIClient:
             if missing_fields:
                 context_prompt += f"\nPriority fields to gather (but don't list to user):\n"
                 for field in missing_fields:
-                    context_prompt += f"- {field}: {ONBOARDING_PROMPTS[field]['question']}\n"
+                    field_config = get_field(field)
+                    context_prompt += f"- {field}: {field_config['question']}\n"
                 
                 # Add specific guidance based on conversation state
                 if not progress.get("name"):
@@ -166,48 +177,19 @@ class OpenAIClient:
             logger.error(f"Error processing message: {str(e)}")
             return "I apologize, but I encountered an error processing your message. Could you please try again?"
 
-    async def process_onboarding_response(self, message: str, conversation_context: dict) -> Dict[str, str]:
-        """Process a user's message and extract any relevant onboarding information."""
+    async def process_onboarding_response(self, message: str, conversation_context: dict, fields_to_extract: list[str] = None) -> Dict[str, str]:
+        """Process a user's message and extract any relevant onboarding information.
+        
+        Args:
+            message: The message to process
+            conversation_context: The current conversation context
+            fields_to_extract: Optional list of fields to extract. If None, extract all fields.
+        """
         try:
             logger.info(f"Processing message for onboarding information: '{message}'")
             
             # Build the system prompt
-            system_prompt = """You are processing a user's message to extract any relevant onboarding information.
-            Look for information that matches any of our required fields, even if we weren't explicitly asking for it.
-            Return a JSON object with any fields you can confidently extract information for.
-            
-            For the name field:
-            - Extract ONLY the actual name (first name and optionally last name)
-            - Remove any extra words like "my name is", "I am", "call me", etc.
-            - If someone says "call me X" or "I go by X", use X as the name
-            - If multiple names are mentioned, use the one that appears to be the person's actual name
-            - If unsure about the name, do not include the name field
-            - Common patterns to look for:
-              * "I am [name]"
-              * "my name is [name]"
-              * "call me [name]"
-              * "this is [name]"
-              * Just "[name]" in response to a name question
-            
-            Required fields:
-            - name: Just the name, no titles or extra words (e.g., "John Smith" not "My name is John Smith")
-            - story: Brief background or journey
-            - current_situation: Current role or status
-            - primary_goal: Main objective or goal
-            - available_resources: Skills, tools, or resources they have
-            - key_challenges: Main obstacles or challenges
-            - how_growgami_help: How they think Growgami can help
-            - telegram_handle: Their Telegram username (if mentioned)
-            
-            Only include fields where you find relevant information. If you're not confident about a piece of information, don't include that field.
-            Format the response as valid JSON with field names as keys.
-            
-            Example name extractions:
-            "Hi, I'm John Smith" -> {"name": "John Smith"}
-            "Call me Sarah" -> {"name": "Sarah"}
-            "This is Mike from Google" -> {"name": "Mike"}
-            "hey everyone" -> {} (no name found)
-            """
+            system_prompt = EXTRACTION_PROMPTS["onboarding_info"]
             
             # Add context about what we already know
             progress = conversation_context.get("onboarding_progress", {})
@@ -216,6 +198,10 @@ class OpenAIClient:
                 for field, value in progress.items():
                     if field not in ["current_field", "is_interrupted", "last_onboarding_field", "completion_status"] and value:
                         system_prompt += f"- {field}: {value}\n"
+            
+            # If fields_to_extract is specified, add it to the prompt
+            if fields_to_extract:
+                system_prompt += f"\nOnly extract information for these fields: {', '.join(fields_to_extract)}"
             
             response = self.client.chat.completions.create(
                 model=self.model,
@@ -231,6 +217,10 @@ class OpenAIClient:
             try:
                 extracted_info = eval(response.choices[0].message.content)
                 if extracted_info:
+                    # Filter out fields that weren't requested
+                    if fields_to_extract:
+                        extracted_info = {k: v for k, v in extracted_info.items() if k in fields_to_extract}
+                    
                     logger.info(f"Successfully extracted information: {extracted_info}")
                     # Extra validation for name field
                     if "name" in extracted_info:
@@ -249,3 +239,31 @@ class OpenAIClient:
         except Exception as e:
             logger.error(f"Error processing onboarding response: {str(e)}")
             return {}
+
+    async def is_asking_about_context(self, message: str, conversation_context: dict) -> Tuple[bool, list[str]]:
+        """Determine if the user is asking about previous context or information.
+        
+        Returns:
+            Tuple[bool, list[str]]: (is_asking_about_context, referenced_fields)
+        """
+        messages = [
+            {"role": "system", "content": CONTEXT_PROMPTS["context_analysis"]},
+            {"role": "user", "content": f"Message: {message}\nContext: {conversation_context}"}
+        ]
+
+        try:
+            response = self.client.chat.completions.create(
+                model=self.model,
+                messages=messages,
+                temperature=0.1,  # Low temperature for consistent results
+                max_tokens=150
+            )
+            
+            result = json.loads(response.choices[0].message.content)
+            logger.info(f"Context analysis: {result['explanation']}")
+            logger.info(f"Referenced fields: {result.get('referenced_fields', [])}")
+            return result["is_asking_about_context"], result.get("referenced_fields", [])
+            
+        except Exception as e:
+            logger.error(f"Error analyzing context: {e}")
+            return False, []  # Default to False and empty list on error

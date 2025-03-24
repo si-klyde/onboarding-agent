@@ -4,7 +4,7 @@ from telegram.ext import ContextTypes
 from ..openai_client.client import OpenAIClient
 from ..database.client import DatabaseClient
 from ..database.models import get_db, ConversationState
-from ..prompts.onboarding import ONBOARDING_PROMPTS
+from ..prompts.onboarding import ONBOARDING_FIELDS
 
 logger = logging.getLogger(__name__)
 
@@ -99,33 +99,53 @@ class TelegramHandlers:
             
             # Process message for any onboarding information
             logger.info("🔍 Processing message for onboarding information...")
+            current_field = conversation_context.get("current_field")
             extracted_info = await self.openai_client.process_onboarding_response(
                 message=user_message,
-                conversation_context=conversation_context
+                conversation_context=conversation_context,
+                fields_to_extract=[current_field] if current_field else None  # Only extract current field
             )
             logger.info(f"📝 Extracted information: {extracted_info}")
             
             # Update any extracted information
-            if extracted_info:
+            if extracted_info and current_field in extracted_info:
                 logger.info(f"✏️ Updating onboarding information: {extracted_info}")
-                for field, value in extracted_info.items():
+                value = extracted_info[current_field]
+                
+                # Check if value is different from what's already stored
+                current_value = conversation_context.get("onboarding_progress", {}).get(current_field)
+                if current_value == value:
+                    logger.info(f"⏭️ Skipping field {current_field} as value '{value}' is already stored")
+                else:
                     # Special handling for name field
-                    if field == "name":
+                    if current_field == "name":
                         logger.info(f"👤 Found name field with value: {value}")
-                        db_user = self.db.get_or_create_user(
-                            telegram_id=str(user.id),
-                            username=user.username,
-                            name=value
-                        )
-                        logger.info(f"✅ Updated user {user.id} name to: {value}")
+                        # Update user table if name is different
+                        if db_user.name != value:
+                            db_user = self.db.get_or_create_user(
+                                telegram_id=str(user.id),
+                                username=user.username,
+                                name=value
+                            )
+                            logger.info(f"✅ Updated user {user.id} name to: {value}")
                     
-                    # Update the field in onboarding progress
-                    logger.info(f"📊 Updating field {field} with value: {value}")
+                    # Update field in onboarding progress
+                    logger.info(f"📊 Updating field {current_field} with value: {value}")
                     self.db.update_onboarding_progress(
                         conversation_id=conversation.conversation_id,
-                        field=field,
+                        field=current_field,
                         value=value
                     )
+                    
+                    # Move to next field after successful update
+                    next_field = self.db.get_next_onboarding_field(conversation.conversation_id)
+                    if next_field:
+                        logger.info(f"🔄 Moving to next field: {next_field}")
+                        self.db.update_onboarding_progress(
+                            conversation_id=conversation.conversation_id,
+                            field="current_field",
+                            value=next_field
+                        )
             else:
                 logger.info("ℹ️ No information extracted from message")
             
@@ -136,6 +156,56 @@ class TelegramHandlers:
                 conversation_context=conversation_context,
                 conversation_history=formatted_history
             )
+            
+            # Check if user is asking about previous context using OpenAI
+            logger.info("🔍 Checking if user is asking about previous context...")
+            is_asking_about_context, referenced_fields = await self.openai_client.is_asking_about_context(
+                message=user_message,
+                conversation_context=conversation_context
+            )
+            
+            # Check if bot's response contains any onboarding information
+            if is_asking_about_context:
+                logger.info(f"✅ User is asking about context, checking bot response for onboarding information... Referenced fields: {referenced_fields}")
+                
+                # Only process bot response for referenced fields
+                bot_extracted_info = await self.openai_client.process_onboarding_response(
+                    message=bot_response,
+                    conversation_context=conversation_context,
+                    fields_to_extract=referenced_fields  # Only extract referenced fields
+                )
+                
+                # Update any information from bot's response
+                if bot_extracted_info:
+                    logger.info(f"✏️ Updating onboarding information from bot response: {bot_extracted_info}")
+                    for field, value in bot_extracted_info.items():
+                        # Check if value is different from what's already stored
+                        current_value = conversation_context.get("onboarding_progress", {}).get(field)
+                        if current_value == value:
+                            logger.info(f"⏭️ Skipping field {field} as value '{value}' is already stored")
+                            continue
+                            
+                        # Special handling for name field
+                        if field == "name":
+                            logger.info(f"👤 Found name field in bot response: {value}")
+                            # Update user table if name is different
+                            if db_user.name != value:
+                                db_user = self.db.get_or_create_user(
+                                    telegram_id=str(user.id),
+                                    username=user.username,
+                                    name=value
+                                )
+                                logger.info(f"✅ Updated user {user.id} name to: {value}")
+                        
+                        # Update field in onboarding progress
+                        logger.info(f"📊 Updating field {field} from bot response: {value}")
+                        self.db.update_onboarding_progress(
+                            conversation_id=conversation.conversation_id,
+                            field=field,
+                            value=value
+                        )
+            else:
+                logger.info("ℹ️ User is not asking about context, skipping bot response processing")
             
             # Store bot's response
             self.db.add_message(

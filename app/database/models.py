@@ -121,13 +121,13 @@ class Conversation(Base):
     # JSONB for onboarding progress
     onboarding_progress = Column(JSONB, default=lambda: {
         "name": None,
-        "story": None,
-        "current_situation": None,
-        "primary_goal": None,
-        "available_resources": None,
-        "key_challenges": None,
-        "how_growgami_help": None,
-        "telegram_handle": None,
+        "story": [],  # Multiple entries for background/journey
+        "current_situation": [],  # Multiple aspects of current status
+        "primary_goal": None,  # Keep single as this should be focused
+        "available_resources": [],  # Multiple skills/tools/resources
+        "key_challenges": [],  # Multiple challenges they face
+        "how_growgami_help": [],  # Multiple ways Growgami can help
+        "telegram_handle": None,  # Keep single as it's a specific identifier
         "current_field": "name",
         "is_interrupted": False,
         "last_onboarding_field": None,
