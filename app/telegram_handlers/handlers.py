@@ -103,22 +103,22 @@ class TelegramHandlers:
             extracted_info = await self.openai_client.process_onboarding_response(
                 message=user_message,
                 conversation_context=conversation_context,
-                fields_to_extract=[current_field] if current_field else None  # Only extract current field
+                fields_to_extract=[current_field] if current_field else None  # Focus on current field
             )
             logger.info(f"📝 Extracted information: {extracted_info}")
             
             # Update any extracted information
-            if extracted_info and current_field in extracted_info:
+            if extracted_info:
                 logger.info(f"✏️ Updating onboarding information: {extracted_info}")
-                value = extracted_info[current_field]
-                
-                # Check if value is different from what's already stored
-                current_value = conversation_context.get("onboarding_progress", {}).get(current_field)
-                if current_value == value:
-                    logger.info(f"⏭️ Skipping field {current_field} as value '{value}' is already stored")
-                else:
+                for field, value in extracted_info.items():
+                    # Check if value is different from what's already stored
+                    current_value = conversation_context.get("onboarding_progress", {}).get(field)
+                    if current_value == value:
+                        logger.info(f"⏭️ Skipping field {field} as value '{value}' is already stored")
+                        continue
+                        
                     # Special handling for name field
-                    if current_field == "name":
+                    if field == "name":
                         logger.info(f"👤 Found name field with value: {value}")
                         # Update user table if name is different
                         if db_user.name != value:
@@ -130,22 +130,32 @@ class TelegramHandlers:
                             logger.info(f"✅ Updated user {user.id} name to: {value}")
                     
                     # Update field in onboarding progress
-                    logger.info(f"📊 Updating field {current_field} with value: {value}")
+                    logger.info(f"📊 Updating field {field} with value: {value}")
                     self.db.update_onboarding_progress(
                         conversation_id=conversation.conversation_id,
-                        field=current_field,
+                        field=field,
                         value=value
                     )
-                    
-                    # Move to next field after successful update
+                
+                # If we successfully updated the current field, move to the next field
+                if current_field and current_field in extracted_info:
+                    # Get the next field from the sequence
                     next_field = self.db.get_next_onboarding_field(conversation.conversation_id)
                     if next_field:
                         logger.info(f"🔄 Moving to next field: {next_field}")
+                        # Update the current field in onboarding progress
                         self.db.update_onboarding_progress(
                             conversation_id=conversation.conversation_id,
                             field="current_field",
                             value=next_field
                         )
+                        # Get the question for the next field
+                        next_question = self.db.get_next_onboarding_prompt(conversation.conversation_id)
+                        logger.info(f"📝 Next question will be: {next_question}")
+                    else:
+                        logger.info("✅ No more fields in sequence")
+                        # Mark onboarding as complete
+                        self.db.complete_conversation(conversation.conversation_id)
             else:
                 logger.info("ℹ️ No information extracted from message")
             
