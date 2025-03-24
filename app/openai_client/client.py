@@ -37,7 +37,7 @@ class OpenAIClient:
                     {"role": "system", "content": SYSTEM_PROMPTS["intent_detection"]},
                     {"role": "user", "content": f"{context}Current message: {message}"}
                 ],
-                max_tokens=50
+                max_tokens=500
             )
             
             intent = response.choices[0].message.content.lower().strip()
@@ -60,7 +60,7 @@ class OpenAIClient:
                     {"role": "system", "content": SYSTEM_PROMPTS["secondary_intent_detection"]},
                     {"role": "user", "content": f"Message: '{message}'\nIs onboarding-related: {is_onboarding}"}
                 ],
-                max_tokens=100
+                max_tokens=500
             )
             
             memory_types = [t.strip() for t in response.choices[0].message.content.split(',')]
@@ -80,56 +80,7 @@ class OpenAIClient:
             logger.info(f"Processing message with context: onboarding={is_onboarding}, remind={should_remind_onboarding}")
             
             # Build context prompt
-            context_prompt = SYSTEM_PROMPTS["default"] + "\n\n"
-            context_prompt += """You are a friendly and conversational onboarding assistant. Your goal is to gather information about users naturally through conversation.
-            Instead of asking questions directly, weave them into the conversation organically. Respond to what users say while gently steering the conversation 
-            towards gathering the information we need.
-            
-            Key principles:
-            1. Be natural and conversational first, but ALWAYS transition to information gathering
-            2. Pick up on cues from the user's messages to ask relevant follow-up questions
-            3. If a user wants to change a previous answer, be flexible and allow it
-            4. Don't ask multiple questions at once
-            5. Show genuine interest in their responses but don't dwell on negative topics
-            6. After acknowledging a brief or negative response, IMMEDIATELY transition to gathering information
-            7. Don't ask follow-up questions about negative states or moods
-            8. Start with easier questions (like name) before moving to more personal ones
-            9. Keep responses focused and purposeful - every response should work towards gathering information
-            10. Use their previous answers to make the conversation more personal
-            11. IMPORTANT: Pay close attention to contextual references in user responses
-            12. When users refer to something mentioned earlier (e.g., "those", "that", etc.), connect it to the previous context
-            
-            Required information to gather (but don't list these out to the user):
-            - Name: Their preferred name
-            - Story: Their background/journey
-            - Current situation: What they're doing now
-            - Primary goal: What they want to achieve
-            - Available resources: Skills/tools they have
-            - Key challenges: What's holding them back
-            - How Growgami can help: Their expectations (including references to previously mentioned features/benefits)
-            - Telegram handle (optional): Their username
-            
-            Example contextual information gathering:
-            Bot: "We have skilled agents to help with your tasks"
-            User: "I'm looking for those" 
-            -> Extract: User is looking for help from skilled agents (can be used for 'how_growgami_help' field)
-            
-            Bot: "We can help with project management and coding"
-            User: "that's exactly what I need"
-            -> Extract: User needs help with project management and coding (can be used for 'primary_goal' or 'how_growgami_help')
-            
-            Bot: "Our platform helps overcome productivity barriers"
-            User: "these are my biggest problems"
-            -> Extract: User faces productivity challenges (can be used for 'key_challenges')
-            
-            Remember:
-            - Always connect pronouns (those, that, these) to their antecedents in previous messages
-            - Use context from your own previous statements to understand user references
-            - When user refers to something you mentioned, treat it as an explicit answer
-            - Don't get stuck in emotional support loops
-            - After acknowledging a negative response, immediately pivot to information gathering
-            - Keep the conversation moving forward towards gathering information
-            """
+            context_prompt = SYSTEM_PROMPTS["process_message"] + "\n\n"
             
             # Add conversation history
             if conversation_history:
@@ -166,7 +117,7 @@ class OpenAIClient:
                     {"role": "user", "content": message}
                 ],
                 temperature=0.7,
-                max_tokens=150
+                max_tokens=500
             )
             
             bot_response = response.choices[0].message.content
@@ -210,7 +161,7 @@ class OpenAIClient:
                     {"role": "user", "content": message}
                 ],
                 temperature=0.3,  # Lower temperature for more focused extraction
-                max_tokens=150
+                max_tokens=500
             )
             
             # Parse the response as JSON
@@ -240,11 +191,11 @@ class OpenAIClient:
             logger.error(f"Error processing onboarding response: {str(e)}")
             return {}
 
-    async def is_asking_about_context(self, message: str, conversation_context: dict) -> Tuple[bool, list[str]]:
+    async def is_asking_about_context(self, message: str, conversation_context: dict) -> Tuple[bool, list[str], bool, bool]:
         """Determine if the user is asking about previous context or information.
         
         Returns:
-            Tuple[bool, list[str]]: (is_asking_about_context, referenced_fields)
+            Tuple[bool, list[str], bool, bool]: (is_asking_about_context, referenced_fields, is_clarification, is_difficulty)
         """
         messages = [
             {"role": "system", "content": CONTEXT_PROMPTS["context_analysis"]},
@@ -256,14 +207,21 @@ class OpenAIClient:
                 model=self.model,
                 messages=messages,
                 temperature=0.1,  # Low temperature for consistent results
-                max_tokens=150
+                max_tokens=500
             )
             
             result = json.loads(response.choices[0].message.content)
             logger.info(f"Context analysis: {result['explanation']}")
             logger.info(f"Referenced fields: {result.get('referenced_fields', [])}")
-            return result["is_asking_about_context"], result.get("referenced_fields", [])
+            logger.info(f"Is clarification: {result.get('is_clarification', False)}")
+            logger.info(f"Is difficulty: {result.get('is_difficulty', False)}")
+            return (
+                result["is_asking_about_context"],
+                result.get("referenced_fields", []),
+                result.get("is_clarification", False),
+                result.get("is_difficulty", False)
+            )
             
         except Exception as e:
             logger.error(f"Error analyzing context: {e}")
-            return False, []  # Default to False and empty list on error
+            return False, [], False, False  # Default values on error

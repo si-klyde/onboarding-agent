@@ -169,7 +169,7 @@ class TelegramHandlers:
             
             # Check if user is asking about previous context using OpenAI
             logger.info("🔍 Checking if user is asking about previous context...")
-            is_asking_about_context, referenced_fields = await self.openai_client.is_asking_about_context(
+            is_asking_about_context, referenced_fields, is_clarification, is_difficulty = await self.openai_client.is_asking_about_context(
                 message=user_message,
                 conversation_context=conversation_context
             )
@@ -177,6 +177,7 @@ class TelegramHandlers:
             # Check if bot's response contains any onboarding information
             if is_asking_about_context:
                 logger.info(f"✅ User is asking about context, checking bot response for onboarding information... Referenced fields: {referenced_fields}")
+                logger.info(f"📝 Context details - Clarification: {is_clarification}, Difficulty: {is_difficulty}")
                 
                 # Only process bot response for referenced fields
                 bot_extracted_info = await self.openai_client.process_onboarding_response(
