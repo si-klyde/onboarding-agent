@@ -11,7 +11,8 @@ from app.prompts.onboarding import (
 )
 from app.prompts.extraction import EXTRACTION_PROMPTS
 from app.prompts.context import CONTEXT_PROMPTS
-from typing import Optional, Dict, Tuple
+from app.utils.context_builder import UnifiedContext
+from typing import Optional, Dict, Tuple, List, Any
 import json
 
 logger = logging.getLogger(__name__)
@@ -21,21 +22,21 @@ class OpenAIClient:
         self.client = OpenAI(api_key=api_key)
         self.model = "gpt-4o-mini"
 
-    async def detect_intent(self, message: str, conversation_history: list[str] = None) -> str:
+    async def detect_intent(self, message: str, context: UnifiedContext = None) -> str:
         """Detect if the message is onboarding-related or casual conversation."""
         try:
             logger.info(f"🤔 Analyzing message intent: '{message}'")
             
-            # Build context from conversation history
-            context = ""
-            if conversation_history:
-                context = "Previous conversation:\n" + "\n".join(conversation_history) + "\n\n"
+            # Build context from conversation history if available
+            context_str = ""
+            if context and context.recent_messages:
+                context_str = "Previous conversation:\n" + "\n".join(context.formatted_history) + "\n\n"
             
             response = self.client.chat.completions.create(
                 model=self.model,
                 messages=[
                     {"role": "system", "content": SYSTEM_PROMPTS["intent_detection"]},
-                    {"role": "user", "content": f"{context}Current message: {message}"}
+                    {"role": "user", "content": f"{context_str}Current message: {message}"}
                 ],
                 max_tokens=500
             )
@@ -72,42 +73,17 @@ class OpenAIClient:
             logger.error(f"Error in memory requirement detection: {e}")
             return ["short_term"]  # Default to short-term memory on error
 
-    async def process_message(self, message: str, is_onboarding: bool,
-                            conversation_context: dict, conversation_history: list[str],
+    async def process_message(self, message: str, context: UnifiedContext,
                             should_remind_onboarding: bool = False) -> str:
         """Process a message with appropriate context"""
         try:
-            logger.info(f"Processing message with context: onboarding={is_onboarding}, remind={should_remind_onboarding}")
+            logger.info(f"Processing message with context: remind={should_remind_onboarding}")
             
-            # Build context prompt
+            # Build context prompt using the context builder's format
             context_prompt = SYSTEM_PROMPTS["process_message"] + "\n\n"
             
-            # Add conversation history
-            if conversation_history:
-                context_prompt += "Previous conversation:\n" + "\n".join(conversation_history) + "\n\n"
-            
-            # Add onboarding context
-            progress = conversation_context.get("onboarding_progress", {})
-            completed_fields = [f for f, v in progress.items() 
-                             if v and f not in ["current_field", "is_interrupted", "last_onboarding_field", "completion_status"]]
-            missing_fields = [f for f in ONBOARDING_SEQUENCE 
-                            if f not in completed_fields and not get_field(f)["optional"]]
-            
-            context_prompt += f"\nInformation gathered so far:\n"
-            for field in completed_fields:
-                context_prompt += f"- {field}: {progress.get(field)}\n"
-            
-            if missing_fields:
-                context_prompt += f"\nPriority fields to gather (but don't list to user):\n"
-                for field in missing_fields:
-                    field_config = get_field(field)
-                    context_prompt += f"- {field}: {field_config['question']}\n"
-                
-                # Add specific guidance based on conversation state
-                if not progress.get("name"):
-                    context_prompt += "\nSince we don't have their name yet, try to naturally ask for it if the conversation allows.\n"
-                elif len(missing_fields) > 1:
-                    context_prompt += f"\nFocus on gathering information about their {missing_fields[0]} while keeping the conversation natural.\n"
+            # Add formatted context
+            context_prompt += context.build_prompt_context()
             
             # Generate response
             response = self.client.chat.completions.create(
@@ -128,14 +104,9 @@ class OpenAIClient:
             logger.error(f"Error processing message: {str(e)}")
             return "I apologize, but I encountered an error processing your message. Could you please try again?"
 
-    async def process_onboarding_response(self, message: str, conversation_context: dict, fields_to_extract: list[str] = None) -> Dict[str, str]:
-        """Process a user's message and extract any relevant onboarding information.
-        
-        Args:
-            message: The message to process
-            conversation_context: The current conversation context
-            fields_to_extract: Optional list of fields to extract. If None, extract all fields.
-        """
+    async def process_onboarding_response(self, message: str, context: UnifiedContext,
+                                        fields_to_extract: List[str] = None) -> Dict[str, Any]:
+        """Process a user's message and extract any relevant onboarding information."""
         try:
             logger.info(f"Processing message for onboarding information: '{message}'")
             
@@ -143,12 +114,14 @@ class OpenAIClient:
             system_prompt = EXTRACTION_PROMPTS["onboarding_info"]
             
             # Add context about what we already know
-            progress = conversation_context.get("onboarding_progress", {})
-            if progress:
+            completed_fields = context.onboarding_progress.completed_fields
+            if completed_fields:
                 system_prompt += "\n\nInformation we already have:\n"
-                for field, value in progress.items():
-                    if field not in ["current_field", "is_interrupted", "last_onboarding_field", "completion_status"] and value:
-                        system_prompt += f"- {field}: {value}\n"
+                for field in completed_fields:
+                    value = context.get_field_value(field)
+                    if isinstance(value, list):
+                        value = ", ".join(value)
+                    system_prompt += f"- {field}: {value}\n"
             
             # If fields_to_extract is specified, add it to the prompt
             if fields_to_extract:
@@ -191,37 +164,48 @@ class OpenAIClient:
             logger.error(f"Error processing onboarding response: {str(e)}")
             return {}
 
-    async def is_asking_about_context(self, message: str, conversation_context: dict) -> Tuple[bool, list[str], bool, bool]:
-        """Determine if the user is asking about previous context or information.
-        
-        Returns:
-            Tuple[bool, list[str], bool, bool]: (is_asking_about_context, referenced_fields, is_clarification, is_difficulty)
-        """
-        messages = [
-            {"role": "system", "content": CONTEXT_PROMPTS["context_analysis"]},
-            {"role": "user", "content": f"Message: {message}\nContext: {conversation_context}"}
-        ]
-
+    async def is_asking_about_context(self, message: str, context: UnifiedContext) -> Tuple[bool, List[str], bool, bool]:
+        """Analyze if the user is asking about or referencing previous context."""
         try:
+            # Build context prompt
+            context_prompt = CONTEXT_PROMPTS["context_analysis"]
+            
+            # Add conversation history
+            if context.recent_messages:
+                context_prompt += "\n\nPrevious conversation:\n" + "\n".join(context.formatted_history)
+            
+            # Add current onboarding progress
+            completed_fields = context.onboarding_progress.completed_fields
+            if completed_fields:
+                context_prompt += "\n\nInformation we have:\n"
+                for field in completed_fields:
+                    value = context.get_field_value(field)
+                    if isinstance(value, list):
+                        value = ", ".join(value)
+                    context_prompt += f"- {field}: {value}\n"
+            
             response = self.client.chat.completions.create(
                 model=self.model,
-                messages=messages,
-                temperature=0.1,  # Low temperature for consistent results
+                messages=[
+                    {"role": "system", "content": context_prompt},
+                    {"role": "user", "content": message}
+                ],
+                temperature=0.3,
                 max_tokens=500
             )
             
-            result = json.loads(response.choices[0].message.content)
-            logger.info(f"Context analysis: {result['explanation']}")
-            logger.info(f"Referenced fields: {result.get('referenced_fields', [])}")
-            logger.info(f"Is clarification: {result.get('is_clarification', False)}")
-            logger.info(f"Is difficulty: {result.get('is_difficulty', False)}")
-            return (
-                result["is_asking_about_context"],
-                result.get("referenced_fields", []),
-                result.get("is_clarification", False),
-                result.get("is_difficulty", False)
-            )
+            try:
+                result = json.loads(response.choices[0].message.content)
+                return (
+                    result["is_asking_about_context"],
+                    result.get("referenced_fields", []),
+                    result.get("is_clarification", False),
+                    result.get("is_difficulty", False)
+                )
+            except Exception as e:
+                logger.error(f"Error parsing context analysis result: {str(e)}")
+                return False, [], False, False
             
         except Exception as e:
-            logger.error(f"Error analyzing context: {e}")
-            return False, [], False, False  # Default values on error
+            logger.error(f"Error analyzing context reference: {str(e)}")
+            return False, [], False, False

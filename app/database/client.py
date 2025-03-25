@@ -108,8 +108,8 @@ class DatabaseClient:
             
         return query.all()
 
-    def update_onboarding_progress(self, conversation_id: int, field: str, value: str) -> Conversation:
-        """Update a specific field in onboarding progress"""
+    def update_onboarding_progress(self, conversation_id: int, field: str, value: Any) -> Optional[Conversation]:
+        """Update a specific field in the onboarding progress"""
         try:
             conversation = self.session.query(Conversation).filter(
                 Conversation.conversation_id == conversation_id
@@ -122,7 +122,16 @@ class DatabaseClient:
             # Get existing progress or initialize with default values
             progress = dict(conversation.onboarding_progress or {})
             
-            # Get field configuration
+            # Handle special fields that aren't in ONBOARDING_FIELDS
+            special_fields = {"current_field", "is_interrupted", "last_onboarding_field"}
+            if field in special_fields:
+                progress[field] = value
+                conversation.onboarding_progress = progress
+                self.session.commit()
+                logger.info(f"Updated special field {field} to {value} for conversation {conversation_id}")
+                return conversation
+            
+            # Get field configuration for regular onboarding fields
             field_config = get_field(field)
             if not field_config:
                 logger.error(f"Invalid field: {field}")
@@ -168,27 +177,19 @@ class DatabaseClient:
                 progress[field] = value.strip() if value else value
                 logger.info(f"Setting {field}={value} for conversation {conversation_id}")
             
-            # Update current_field to the next field
-            next_field = get_next_field(field)
-            if next_field:
-                progress["current_field"] = next_field
-                logger.info(f"Next field set to {next_field} for conversation {conversation_id}")
-            else:
-                progress["current_field"] = None
-                logger.info(f"No next field available for conversation {conversation_id}")
+            # Update completion status for regular fields
+            if "completion_status" not in progress:
+                progress["completion_status"] = {}
             
-            # Update completion status
-            progress["completion_status"] = {
-                field_name: bool(progress.get(field_name)) if not get_field(field_name)["is_array"]
-                else bool(progress.get(field_name) and len(progress[field_name]) > 0)
-                for field_name in ONBOARDING_FIELDS.keys()
-            }
+            progress["completion_status"][field] = bool(progress.get(field)) if not field_config["is_array"] else bool(progress.get(field) and len(progress[field]) > 0)
             
             # Add required metadata fields if they don't exist
             if "is_interrupted" not in progress:
                 progress["is_interrupted"] = False
             if "last_onboarding_field" not in progress:
                 progress["last_onboarding_field"] = None
+            if "current_field" not in progress:
+                progress["current_field"] = "name"
             
             # Explicitly update the conversation's onboarding_progress
             conversation.onboarding_progress = progress
