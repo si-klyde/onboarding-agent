@@ -238,7 +238,17 @@ class OpenAIClient:
             
             # Parse the response
             try:
-                result = json.loads(response.choices[0].message.content)
+                content = response.choices[0].message.content
+                logger.info(f"Raw response from OpenAI: {content}")
+                
+                # Try to find JSON in the response
+                start_idx = content.find('{')
+                end_idx = content.rfind('}')
+                if start_idx >= 0 and end_idx > start_idx:
+                    json_str = content[start_idx:end_idx + 1]
+                    result = json.loads(json_str)
+                else:
+                    raise ValueError("No JSON found in response")
                 
                 # Ensure we have all required fields
                 if not isinstance(result.get("intents"), list):
@@ -256,7 +266,16 @@ class OpenAIClient:
                 
             except Exception as e:
                 logger.error(f"Error parsing intent classification response: {str(e)}")
-                raise
+                return {
+                    "primary_intent": "CASUAL_CHAT",
+                    "all_intents": [{
+                        "intent": "CASUAL_CHAT",
+                        "confidence": 0.5,
+                        "reasoning": "Error parsing response, defaulting to casual chat"
+                    }],
+                    "conversation_context": {},
+                    "reasoning": f"Error parsing response: {str(e)}"
+                }
             
         except Exception as e:
             logger.error(f"Error classifying intent: {str(e)}")

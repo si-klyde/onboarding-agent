@@ -14,7 +14,7 @@ class TelegramHandlers:
         self.openai_client = openai_client
         self.session = next(get_db())
         self.db = DatabaseClient(self.session)
-        self.context_builder = ContextBuilder()
+        self.context_builder = ContextBuilder(self.db)
 
     async def start(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
         """Send a message when the command /start is issued."""
@@ -87,7 +87,8 @@ class TelegramHandlers:
             
             # Get session context and build unified context
             raw_context = self.db.get_session_context(session.id)
-            unified_context = self.context_builder.build_context(raw_context)
+            context_dict = await self.context_builder.build_context(raw_context)
+            unified_context = self.context_builder.build_context_from_raw(context_dict)
             
             # Store user's message
             self.db.add_message(
@@ -98,7 +99,7 @@ class TelegramHandlers:
             
             # Process message for any onboarding information
             logger.info("🔍 Processing message for onboarding information...")
-            current_field = unified_context.metadata.get("current_field")
+            current_field = unified_context.onboarding_progress.current_field
             extracted_info = await self.openai_client.process_onboarding_response(
                 message=user_message,
                 context=unified_context,

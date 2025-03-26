@@ -151,15 +151,15 @@ class OnboardingField(Base):
     id = Column(Integer, primary_key=True)
     session_id = Column(Integer, ForeignKey('conversation_sessions.id'), nullable=False)
     field_name = Column(String(100), nullable=False)
-    field_value = Column(Text)
+    field_value = Column(Text)  # Can store either string or JSON array
     source = Column(String(50))  # 'user', 'system', 'grok'
     updated_at = Column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
     confidence_score = Column(Numeric(3, 2))  # For answer quality
     
-    # Changed unique constraint to allow multiple values per field
-    __table_args__ = (
-        UniqueConstraint('session_id', 'field_name', name='uix_field_name'),
-    )
+    # Remove unique constraint to allow multiple values for array fields
+    # __table_args__ = (
+    #     UniqueConstraint('session_id', 'field_name', name='uix_field_name'),
+    # )
     
     # Relationship
     session = relationship("ConversationSession", back_populates="onboarding_fields")

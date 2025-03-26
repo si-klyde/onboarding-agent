@@ -418,4 +418,12 @@ class DatabaseClient:
             self.session.commit()
             logger.info(f"Updated metadata for session {session_id}")
         
-        return session 
+        return session
+
+    def get_session(self, session_id: str) -> ConversationSession:
+        """Get a conversation session by ID"""
+        return self.session.query(ConversationSession).filter(ConversationSession.id == session_id).first()
+
+    def get_session_fields(self, session_id: str) -> List[OnboardingField]:
+        """Get onboarding fields for a session"""
+        return self.session.query(OnboardingField).filter(OnboardingField.session_id == session_id).all() 

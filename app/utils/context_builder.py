@@ -140,6 +140,45 @@ class UnifiedContext:
 
         return "\n".join(prompt_parts)
 
+    def to_dict(self) -> Dict[str, Any]:
+        """Convert the context to a dictionary format for JSON serialization."""
+        return {
+            "conversation_id": self.conversation_id,
+            "state": self.state.value,
+            "created_at": self.created_at.isoformat(),
+            "updated_at": self.updated_at.isoformat(),
+            "user": {
+                "telegram_id": self.user.telegram_id,
+                "name": self.user.name,
+                "username": self.user.username
+            } if self.user else None,
+            "onboarding_progress": {
+                "current_field": self.onboarding_progress.current_field,
+                "is_interrupted": self.onboarding_progress.is_interrupted,
+                "last_onboarding_field": self.onboarding_progress.last_onboarding_field,
+                "completion_status": self.onboarding_progress.completion_status,
+                "fields": {
+                    name: {
+                        "value": value.value,
+                        "is_array": value.is_array,
+                        "is_complete": value.is_complete,
+                        "last_updated": value.last_updated.isoformat() if value.last_updated else None
+                    }
+                    for name, value in self.onboarding_progress.fields.items()
+                }
+            },
+            "recent_messages": [
+                {
+                    "message_id": msg.message_id,
+                    "sender": msg.sender,
+                    "content": msg.content,
+                    "timestamp": msg.timestamp.isoformat(),
+                    "order_index": msg.order_index
+                }
+                for msg in self.recent_messages
+            ]
+        }
+
 class ContextBuilder:
     """Builds and manages unified conversation context."""
 
@@ -157,56 +196,65 @@ class ContextBuilder:
             "metadata": {}
         }
 
-    async def build_context(self, session_id: str) -> Dict[str, Any]:
+    async def build_context(self, session_id: Union[str, int]) -> Dict[str, Any]:
         """Build unified context for the current conversation"""
         try:
+            # Convert session_id to int if it's a string
+            if isinstance(session_id, dict):
+                session_id = session_id.get('session_id')
+            session_id = int(session_id) if isinstance(session_id, str) else session_id
+            
             # Get session info
             session = self.db_client.get_session(session_id)
             if not session:
                 logger.error(f"Session {session_id} not found")
-                return self.context
+                return None
                 
-            self.context["session_info"] = {
-                "id": session.id,
-                "user_id": session.user_id,
-                "status": session.status,
-                "created_at": session.created_at.isoformat(),
-                "updated_at": session.updated_at.isoformat()
-            }
-            
-            # Get onboarding state
-            self.context["onboarding_state"] = {
-                "current_field": session.metadata.get("current_field"),
-                "completed_fields": session.metadata.get("completed_fields", []),
-                "required_fields": session.metadata.get("required_fields", []),
-                "optional_fields": session.metadata.get("optional_fields", [])
-            }
-            
-            # Get conversation history
+            # Get messages
             messages = self.db_client.get_session_history(session_id)
-            self.context["conversation_history"] = [
-                {
-                    "id": msg.id,
-                    "sender": msg.sender,
-                    "content": msg.content,
-                    "intent": msg.intent,
-                    "timestamp": msg.created_at.isoformat(),
-                    "metadata": msg.metadata
-                }
-                for msg in messages
-            ]
             
-            # Get field history
-            self.context["field_history"] = session.metadata.get("field_history", {})
+            # Get fields
+            fields = self.db_client.get_session_fields(session_id)
             
-            # Get additional metadata
-            self.context["metadata"] = {
-                k: v for k, v in session.metadata.items()
-                if k not in ["current_field", "completed_fields", "required_fields", "optional_fields", "field_history"]
+            # Build context
+            metadata = session.metadata or {}
+            context = {
+                "conversation_id": session.id,
+                "state": session.status,
+                "created_at": session.started_at,
+                "updated_at": session.updated_at,
+                "user": {
+                    "telegram_id": session.user.telegram_id,
+                    "name": session.user.name,
+                    "username": session.user.username
+                },
+                "onboarding_progress": {
+                    "current_field": metadata.get("current_field") if isinstance(metadata, dict) else None,
+                    "is_interrupted": metadata.get("is_interrupted", False) if isinstance(metadata, dict) else False,
+                    "last_onboarding_field": metadata.get("last_onboarding_field") if isinstance(metadata, dict) else None,
+                    "completion_status": metadata.get("completion_status", {}) if isinstance(metadata, dict) else {}
+                },
+                "recent_messages": [
+                    {
+                        "message_id": msg.id,
+                        "sender": msg.sender,
+                        "content": msg.content,
+                        "timestamp": msg.timestamp,
+                        "order_index": idx
+                    }
+                    for idx, msg in enumerate(messages)
+                ]
             }
+            
+            # Add field values
+            for field in fields:
+                field_name = field.field_name
+                if field_name not in context["onboarding_progress"]:
+                    context["onboarding_progress"][field_name] = []
+                context["onboarding_progress"][field_name].append(field.field_value)
             
             logger.info(f"Built context for session {session_id}")
-            return self.context
+            return context
             
         except Exception as e:
             logger.error(f"Error building context: {str(e)}")

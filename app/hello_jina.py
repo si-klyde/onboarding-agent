@@ -56,7 +56,7 @@ def main():
         session = next(get_db())
         db_client = DatabaseClient(session)
         logger.info("🧹 Cleaning up duplicate conversations...")
-        db_client.cleanup_duplicate_conversations()
+        # db_client.cleanup_duplicate_conversations()  # Removed as not implemented yet
         
         # Initialize Telegram handlers
         telegram_handlers = TelegramHandlers(openai_client)
