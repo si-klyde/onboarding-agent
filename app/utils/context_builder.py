@@ -248,6 +248,7 @@ class ContextBuilder:
                         "order_index": idx
                     }
                     for idx, msg in enumerate(messages)
+                    if msg.sender == "user"  # Only include user messages in context
                 ]
             }
             

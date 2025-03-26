@@ -100,66 +100,76 @@ class TelegramHandlers:
             # Process message for any onboarding information
             logger.info("🔍 Processing message for onboarding information...")
             current_field = unified_context.onboarding_progress.current_field
-            extracted_info = await self.openai_client.process_onboarding_response(
-                message=user_message,
-                context=unified_context,
-                fields_to_extract=[current_field] if current_field else None
-            )
-            logger.info(f"📝 Extracted information: {extracted_info}")
             
-            # Update fields if information was extracted
-            if extracted_info:
-                for field_name, value in extracted_info.items():
-                    # Check if onboarding is complete
-                    is_complete = unified_context.onboarding_progress.completion_status.get("all_fields_gathered", False)
-                    
-                    # Only allow updates if:
-                    # 1. Onboarding is not complete, or
-                    # 2. Field is an array field (can have multiple values)
-                    field_config = self.context_builder.get_field_config(field_name)
-                    if not is_complete or (field_config and field_config.get("is_array", False)):
-                        if self.context_builder.update_field_value(unified_context, field_name, value):
-                            logger.info(f"✅ Updated field: {field_name}")
+            # Only process user messages for onboarding information
+            if user_message:  # This is a user message
+                extracted_info = await self.openai_client.process_onboarding_response(
+                    message=user_message,
+                    context=unified_context,
+                    fields_to_extract=[current_field] if current_field else None
+                )
+                logger.info(f"📝 Extracted information: {extracted_info}")
                 
-                # If we successfully updated the current field, move to the next field
-                if current_field and current_field in extracted_info:
-                    next_field = self.context_builder.get_next_field(unified_context)
-                    if next_field:
-                        logger.info(f"🔄 Moving to next field: {next_field}")
-                        self.db.update_session_metadata(
-                            session_id=session.id,
-                            metadata={"current_field": next_field}
-                        )
-                        next_question = self.db.get_next_onboarding_prompt(session.id)
-                        logger.info(f"📝 Next question will be: {next_question}")
-                    else:
-                        logger.info("✅ All required fields gathered")
-                        # Update metadata to indicate completion but keep session active
-                        self.db.update_session_metadata(
-                            session_id=session.id,
-                            metadata={
-                                "current_field": None,
-                                "completion_status": {
-                                    "all_fields_gathered": True,
-                                    "completion_message_sent": False  # Flag to track if we've sent the completion message
+                # Update fields if information was extracted
+                if extracted_info:
+                    for field_name, value in extracted_info.items():
+                        # Check if onboarding is complete
+                        is_complete = unified_context.onboarding_progress.completion_status.get("all_fields_gathered", False)
+                        
+                        # Only allow updates if:
+                        # 1. Onboarding is not complete, or
+                        # 2. Field is an array field (can have multiple values)
+                        field_config = self.context_builder.get_field_config(field_name)
+                        if not is_complete or (field_config and field_config.get("is_array", False)):
+                            # Use database client to update the field
+                            if self.db.update_onboarding_field(
+                                session_id=session.id,
+                                field_name=field_name,
+                                field_value=value,
+                                source="user",
+                                confidence_score=0.9  # High confidence for direct statements
+                            ):
+                                logger.info(f"✅ Updated field: {field_name}")
+                
+                    # If we successfully updated the current field, move to the next field
+                    if current_field and current_field in extracted_info:
+                        next_field = self.context_builder.get_next_field(unified_context)
+                        if next_field:
+                            logger.info(f"🔄 Moving to next field: {next_field}")
+                            self.db.update_session_metadata(
+                                session_id=session.id,
+                                metadata={"current_field": next_field}
+                            )
+                            next_question = self.db.get_next_onboarding_prompt(session.id)
+                            logger.info(f"📝 Next question will be: {next_question}")
+                        else:
+                            logger.info("✅ All required fields gathered")
+                            # Update metadata to indicate completion but keep session active
+                            self.db.update_session_metadata(
+                                session_id=session.id,
+                                metadata={
+                                    "current_field": None,
+                                    "completion_status": {
+                                        "all_fields_gathered": True,
+                                        "completion_message_sent": False  # Flag to track if we've sent the completion message
+                                    }
                                 }
-                            }
-                        )
-                        # Add a completion message to the context
-                        completion_message = (
-                            "Great! I've gathered all the required information for your onboarding. "
-                            "Feel free to continue chatting with me - I'm always happy to learn more about you "
-                            "and help with any questions you might have!"
-                        )
-                        self.db.add_message(
-                            session_id=session.id,
-                            sender="bot",
-                            content=completion_message
-                        )
-                        await update.message.reply_text(completion_message)
-                        return  # Return early to avoid duplicate messages
+                            )
+                            # Add a completion message to the context
+                            completion_message = (
+                                "Great! I've gathered all the required information for your onboarding. "
+                                "Feel free to continue chatting with me - I'm always happy to learn more about you "
+                                "and help with any questions you might have!"
+                            )
+                            self.db.add_message(
+                                session_id=session.id,
+                                sender="bot",
+                                content=completion_message
+                            )
+                            await update.message.reply_text(completion_message)
+                            return  # Return early to avoid duplicate messages
             else:
-                logger.info("ℹ️ No information extracted from message")
+                logger.info("ℹ️ Skipping onboarding extraction for bot message")
             
             # Generate conversational response
             bot_response = await self.openai_client.process_message(
