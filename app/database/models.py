@@ -1,5 +1,5 @@
 from datetime import datetime
-from sqlalchemy import Column, Integer, String, DateTime, Text, ForeignKey, Enum, create_engine, text
+from sqlalchemy import Column, Integer, String, DateTime, Text, ForeignKey, Enum, create_engine, text, UniqueConstraint, Numeric
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import declarative_base, relationship, sessionmaker
 from sqlalchemy.sql import func
@@ -92,7 +92,7 @@ def get_db():
     finally:
         db.close()
 
-class ConversationState(enum.Enum):
+class ConversationStatus(enum.Enum):
     ACTIVE = "active"
     ARCHIVED = "archived"
     COMPLETED = "completed"
@@ -107,47 +107,59 @@ class User(Base):
     last_active_at = Column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
     
     # Relationships
-    conversations = relationship("Conversation", back_populates="user", cascade="all, delete-orphan")
+    sessions = relationship("ConversationSession", back_populates="user", cascade="all, delete-orphan")
 
-class Conversation(Base):
-    __tablename__ = 'conversations'
-
-    conversation_id = Column(Integer, primary_key=True)
-    user_id = Column(String(255), ForeignKey('users.telegram_id'), nullable=False, unique=True)
-    state = Column(Enum(ConversationState), default=ConversationState.ACTIVE)
-    created_at = Column(DateTime(timezone=True), server_default=func.now())
-    updated_at = Column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
+class ConversationSession(Base):
+    """Represents a conversation session with a user"""
+    __tablename__ = "conversation_sessions"
     
-    # JSONB for onboarding progress
-    onboarding_progress = Column(JSONB, default=lambda: {
-        "name": None,
-        "story": [],  # Multiple entries for background/journey
-        "current_situation": [],  # Multiple aspects of current status
-        "primary_goal": None,  # Keep single as this should be focused
-        "available_resources": [],  # Multiple skills/tools/resources
-        "key_challenges": [],  # Multiple challenges they face
-        "how_growgami_help": [],  # Multiple ways Growgami can help
-        "telegram_handle": None,  # Keep single as it's a specific identifier
-        "current_field": "name",
-        "is_interrupted": False,
-        "last_onboarding_field": None,
-        "completion_status": {}
-    })
+    id = Column(Integer, primary_key=True)
+    user_id = Column(String(255), ForeignKey("users.telegram_id"), nullable=False)
+    conversation_type = Column(String(50), nullable=False, default="onboarding")
+    status = Column(Enum(ConversationStatus), nullable=False, default=ConversationStatus.ACTIVE)
+    started_at = Column(DateTime(timezone=True), nullable=False, default=datetime.utcnow)
+    updated_at = Column(DateTime(timezone=True), nullable=False, default=datetime.utcnow, onupdate=datetime.utcnow)
+    session_metadata = Column(JSONB, nullable=True)  # Renamed from metadata to session_metadata
     
     # Relationships
-    user = relationship("User", back_populates="conversations")
-    messages = relationship("Message", back_populates="conversation", cascade="all, delete-orphan")
+    user = relationship("User", back_populates="sessions")
+    messages = relationship("Message", back_populates="session", cascade="all, delete-orphan")
+    onboarding_fields = relationship("OnboardingField", back_populates="session", cascade="all, delete-orphan")
+    
+    # Unique constraint to ensure only one active conversation per user
+    __table_args__ = (
+        UniqueConstraint('user_id', 'status', name='uix_user_active_session'),
+    )
 
 class Message(Base):
     __tablename__ = 'messages'
-
-    message_id = Column(Integer, primary_key=True)
-    conversation_id = Column(Integer, ForeignKey('conversations.conversation_id'), nullable=False)
-    user_id = Column(String(255), ForeignKey('users.telegram_id'), nullable=False)
-    sender = Column(String(50), nullable=False)  # 'user' or 'bot'
+    
+    id = Column(Integer, primary_key=True)
+    session_id = Column(Integer, ForeignKey('conversation_sessions.id'), nullable=False)
+    sender = Column(String(20), nullable=False)  # 'user', 'bot', etc.
     content = Column(Text, nullable=False)
     timestamp = Column(DateTime(timezone=True), server_default=func.now())
-    order_index = Column(Integer, nullable=False)
+    intent = Column(String(50))  # For intent classification
+    message_metadata = Column(JSONB, default=dict)  # For rich context data
     
-    # Relationship with conversation
-    conversation = relationship("Conversation", back_populates="messages") 
+    # Relationship
+    session = relationship("ConversationSession", back_populates="messages")
+
+class OnboardingField(Base):
+    __tablename__ = 'onboarding_fields'
+    
+    id = Column(Integer, primary_key=True)
+    session_id = Column(Integer, ForeignKey('conversation_sessions.id'), nullable=False)
+    field_name = Column(String(100), nullable=False)
+    field_value = Column(Text)
+    source = Column(String(50))  # 'user', 'system', 'grok'
+    updated_at = Column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
+    confidence_score = Column(Numeric(3, 2))  # For answer quality
+    
+    # Prevent exact duplicates
+    __table_args__ = (
+        UniqueConstraint('session_id', 'field_name', 'field_value', name='uix_field_value'),
+    )
+    
+    # Relationship
+    session = relationship("ConversationSession", back_populates="onboarding_fields") 
