@@ -14,6 +14,7 @@ from app.prompts.context import CONTEXT_PROMPTS
 from app.utils.context_builder import UnifiedContext
 from typing import Optional, Dict, Tuple, List, Any
 import json
+from app.prompts.intent import INTENT_PROMPTS
 
 logger = logging.getLogger(__name__)
 
@@ -209,3 +210,26 @@ class OpenAIClient:
         except Exception as e:
             logger.error(f"Error analyzing context reference: {str(e)}")
             return False, [], False, False
+
+    async def classify_intent(self, message: str, context: Dict) -> str:
+        """Classify the intent of a message using GPT-4"""
+        # Get the prompt template
+        prompt_template = INTENT_PROMPTS["intent_classification"]
+            
+        # Format the prompt
+        prompt = prompt_template.format(
+            message=message,
+            context=json.dumps(context, indent=2)
+        )
+        
+        # Call GPT-4 with the prompt
+        response = await self.client.chat.completions.create(
+            model="gpt-4o-mini",
+            messages=[
+                {"role": "system", "content": prompt},
+                {"role": "user", "content": message}
+            ],
+            temperature=0.2  # Low temperature for more consistent classification
+        )
+        
+        return response.choices[0].message.content
