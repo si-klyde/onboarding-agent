@@ -3,7 +3,7 @@
 from dataclasses import dataclass, field
 from typing import List, Dict, Any, Optional, Union
 from datetime import datetime
-from ..database.models import ConversationState
+from ..database.models import ConversationStatus
 from ..prompts.onboarding import (
     ONBOARDING_SEQUENCE,
     get_field,
@@ -11,6 +11,11 @@ from ..prompts.onboarding import (
     get_array_fields,
     get_single_fields
 )
+from ..database.client import DatabaseClient
+import json
+import logging
+
+logger = logging.getLogger(__name__)
 
 @dataclass
 class UserContext:
@@ -66,7 +71,7 @@ class OnboardingProgress:
 class UnifiedContext:
     """Complete conversation context combining all components."""
     conversation_id: int
-    state: ConversationState
+    state: ConversationStatus
     created_at: datetime
     updated_at: datetime
     user: UserContext
@@ -138,12 +143,109 @@ class UnifiedContext:
 class ContextBuilder:
     """Builds and manages unified conversation context."""
 
-    def __init__(self):
+    def __init__(self, db_client: DatabaseClient):
+        self.db_client = db_client
         self.array_fields = set(get_array_fields())
         self.single_fields = set(get_single_fields())
         self.required_fields = set(get_required_fields())
+        self.context = {
+            "session_info": {},
+            "onboarding_state": {},
+            "conversation_history": [],
+            "current_field": None,
+            "field_history": {},
+            "metadata": {}
+        }
 
-    def build_context(self, raw_context: Dict[str, Any]) -> UnifiedContext:
+    async def build_context(self, session_id: str) -> Dict[str, Any]:
+        """Build unified context for the current conversation"""
+        try:
+            # Get session info
+            session = self.db_client.get_session(session_id)
+            if not session:
+                logger.error(f"Session {session_id} not found")
+                return self.context
+                
+            self.context["session_info"] = {
+                "id": session.id,
+                "user_id": session.user_id,
+                "status": session.status,
+                "created_at": session.created_at.isoformat(),
+                "updated_at": session.updated_at.isoformat()
+            }
+            
+            # Get onboarding state
+            self.context["onboarding_state"] = {
+                "current_field": session.metadata.get("current_field"),
+                "completed_fields": session.metadata.get("completed_fields", []),
+                "required_fields": session.metadata.get("required_fields", []),
+                "optional_fields": session.metadata.get("optional_fields", [])
+            }
+            
+            # Get conversation history
+            messages = self.db_client.get_session_history(session_id)
+            self.context["conversation_history"] = [
+                {
+                    "id": msg.id,
+                    "sender": msg.sender,
+                    "content": msg.content,
+                    "intent": msg.intent,
+                    "timestamp": msg.created_at.isoformat(),
+                    "metadata": msg.metadata
+                }
+                for msg in messages
+            ]
+            
+            # Get field history
+            self.context["field_history"] = session.metadata.get("field_history", {})
+            
+            # Get additional metadata
+            self.context["metadata"] = {
+                k: v for k, v in session.metadata.items()
+                if k not in ["current_field", "completed_fields", "required_fields", "optional_fields", "field_history"]
+            }
+            
+            logger.info(f"Built context for session {session_id}")
+            return self.context
+            
+        except Exception as e:
+            logger.error(f"Error building context: {str(e)}")
+            return self.context
+
+    def update_context(self, updates: Dict[str, Any]) -> None:
+        """Update context with new information"""
+        try:
+            for key, value in updates.items():
+                if key in self.context:
+                    if isinstance(self.context[key], dict):
+                        self.context[key].update(value)
+                    else:
+                        self.context[key] = value
+                else:
+                    self.context[key] = value
+                    
+            logger.info("Context updated successfully")
+            
+        except Exception as e:
+            logger.error(f"Error updating context: {str(e)}")
+
+    def get_context(self) -> Dict[str, Any]:
+        """Get current context"""
+        return self.context
+
+    def clear_context(self) -> None:
+        """Clear all context"""
+        self.context = {
+            "session_info": {},
+            "onboarding_state": {},
+            "conversation_history": [],
+            "current_field": None,
+            "field_history": {},
+            "metadata": {}
+        }
+        logger.info("Context cleared")
+
+    def build_context_from_raw(self, raw_context: Dict[str, Any]) -> UnifiedContext:
         """Build a unified context from raw database context."""
         # Extract user context
         user = UserContext(

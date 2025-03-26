@@ -2,7 +2,7 @@ import logging
 from datetime import datetime, timedelta
 from sqlalchemy.orm import Session
 from sqlalchemy import and_, desc, func
-from typing import Optional, List, Dict, Any, Tuple
+from typing import Optional, List, Dict, Any, Tuple, Union
 from sqlalchemy.exc import IntegrityError
 
 from .models import User, ConversationSession, Message, OnboardingField, ConversationStatus
@@ -68,7 +68,14 @@ class DatabaseClient:
             session = ConversationSession(
                 user_id=user_id,
                 conversation_type=conversation_type,
-                status=ConversationStatus.ACTIVE
+                status=ConversationStatus.ACTIVE,
+                metadata={
+                    "current_field": None,
+                    "completed_fields": [],
+                    "required_fields": get_required_fields(),
+                    "optional_fields": [f for f in ONBOARDING_FIELDS if f not in get_required_fields()],
+                    "field_history": {}
+                }
             )
             self.session.add(session)
             self.session.commit()
@@ -77,12 +84,17 @@ class DatabaseClient:
             
         except IntegrityError:
             self.session.rollback()
+            # Try to get the session again after rollback
             session = self.session.query(ConversationSession).filter(
                 ConversationSession.user_id == user_id,
                 ConversationSession.status == ConversationStatus.ACTIVE
             ).first()
-            logger.info(f"Using existing session for user {user_id} after integrity error")
-            return session
+            if session:
+                logger.info(f"Using existing session for user {user_id} after integrity error")
+                return session
+            else:
+                logger.error(f"Failed to create or retrieve session for user {user_id}")
+                raise
 
     def add_message(self, session_id: int, sender: str, content: str, intent: Optional[str] = None, metadata: Optional[Dict] = None) -> Message:
         """Add a new message to the session"""
@@ -91,7 +103,7 @@ class DatabaseClient:
             sender=sender,
             content=content,
             intent=intent,
-            metadata=metadata or {}
+            message_metadata=metadata if isinstance(metadata, dict) else {}
         )
         self.session.add(message)
         self.session.commit()
@@ -106,94 +118,149 @@ class DatabaseClient:
         if limit:
             query = query.limit(limit)
             
-        return query.all()
+        messages = query.all()
+        
+        # Ensure metadata is properly initialized for each message
+        for msg in messages:
+            if not isinstance(msg.message_metadata, dict):
+                msg.message_metadata = {}
+                
+        return messages
 
-    def update_onboarding_field(self, session_id: int, field_name: str, field_value: str, 
+    def update_onboarding_field(self, session_id: int, field_name: str, field_value: Union[str, List[str]], 
                               source: str = "user", confidence_score: float = 1.0) -> Optional[OnboardingField]:
         """Update or create an onboarding field"""
         try:
-            # Check for existing field value
-            existing_field = self.session.query(OnboardingField).filter(
-                OnboardingField.session_id == session_id,
-                OnboardingField.field_name == field_name,
-                OnboardingField.field_value == field_value
-            ).first()
-            
-            if existing_field:
+            # Get field configuration
+            field_config = get_field(field_name)
+            if not field_config:
+                logger.error(f"Invalid field name: {field_name}")
+                return None
+                
+            # Handle array fields
+            if field_config["is_array"]:
+                if isinstance(field_value, str):
+                    field_value = [field_value]
+                elif not isinstance(field_value, list):
+                    logger.error(f"Invalid value type for array field {field_name}")
+                    return None
+                    
+                # Store each value separately
+                fields = []
+                for value in field_value:
+                    field = OnboardingField(
+                        session_id=session_id,
+                        field_name=field_name,
+                        field_value=value,
+                        source=source,
+                        confidence_score=confidence_score
+                    )
+                    self.session.add(field)
+                    fields.append(field)
+                self.session.commit()
+                return fields[0] if fields else None
+                
+            # Handle single value fields
+            else:
+                if not isinstance(field_value, str):
+                    logger.error(f"Invalid value type for single field {field_name}")
+                    return None
+                    
+                # Check for existing field value
+                existing_field = self.session.query(OnboardingField).filter(
+                    OnboardingField.session_id == session_id,
+                    OnboardingField.field_name == field_name
+                ).first()
+                
+                if existing_field:
+                    # Update existing field
+                    existing_field.field_value = field_value
+                    existing_field.source = source
+                    existing_field.confidence_score = confidence_score
+                    existing_field.updated_at = datetime.utcnow()
+                else:
+                    # Create new field
+                    existing_field = OnboardingField(
+                        session_id=session_id,
+                        field_name=field_name,
+                        field_value=field_value,
+                        source=source,
+                        confidence_score=confidence_score
+                    )
+                    self.session.add(existing_field)
+                
+                self.session.commit()
                 return existing_field
-            
-            # Create new field
-            field = OnboardingField(
-                session_id=session_id,
-                field_name=field_name,
-                field_value=field_value,
-                source=source,
-                confidence_score=confidence_score
-            )
-            self.session.add(field)
-            self.session.commit()
-            return field
-            
-        except IntegrityError:
+                
+        except IntegrityError as e:
             self.session.rollback()
+            logger.error(f"Database integrity error: {str(e)}")
+            return None
+        except Exception as e:
+            self.session.rollback()
+            logger.error(f"Error updating onboarding field: {str(e)}")
             return None
 
     def get_session_context(self, session_id: int, message_limit: int = None) -> Dict[str, Any]:
         """Get full session context including user, fields, and messages"""
-        session = self.session.query(ConversationSession).filter(
-            ConversationSession.id == session_id
-        ).first()
-        
-        if not session:
+        try:
+            session = self.session.query(ConversationSession).filter(
+                ConversationSession.id == session_id
+            ).first()
+            
+            if not session:
+                logger.error(f"Session {session_id} not found")
+                return {}
+                
+            user = self.session.query(User).filter(
+                User.telegram_id == session.user_id
+            ).first()
+            
+            # Get messages
+            messages = self.get_session_history(session_id, message_limit)
+            
+            # Get field data with array handling
+            fields = self.session.query(OnboardingField).filter(
+                OnboardingField.session_id == session_id
+            ).all()
+            
+            field_dict = {}
+            for field in fields:
+                field_config = get_field(field.field_name)
+                if field_config and field_config["is_array"]:
+                    if field.field_name not in field_dict:
+                        field_dict[field.field_name] = []
+                    field_dict[field.field_name].append(field.field_value)
+                else:
+                    field_dict[field.field_name] = field.field_value
+            
+            return {
+                "session_id": session_id,
+                "status": session.status.value,
+                "started_at": session.started_at,
+                "updated_at": session.updated_at,
+                "metadata": session.metadata,
+                "user": {
+                    "telegram_id": user.telegram_id,
+                    "name": user.name,
+                    "username": user.username
+                } if user else None,
+                "onboarding_fields": field_dict,
+                "recent_messages": [
+                    {
+                        "id": msg.id,
+                        "sender": msg.sender,
+                        "content": msg.content,
+                        "timestamp": msg.timestamp,
+                        "intent": msg.intent,
+                        "metadata": msg.message_metadata if isinstance(msg.message_metadata, dict) else {}
+                    }
+                    for msg in messages
+                ]
+            }
+        except Exception as e:
+            logger.error(f"Error getting session context: {str(e)}")
             return {}
-        
-        # Get all messages from current session
-        messages = self.get_session_history(session_id, message_limit)
-        
-        # Get user info
-        user = self.session.query(User).filter(User.telegram_id == session.user_id).first()
-        
-        # Get onboarding fields
-        fields = self.session.query(OnboardingField).filter(
-            OnboardingField.session_id == session_id
-        ).all()
-        
-        # Organize fields by name
-        field_dict = {}
-        for field in fields:
-            if field.field_name not in field_dict:
-                field_dict[field.field_name] = []
-            field_dict[field.field_name].append({
-                "value": field.field_value,
-                "source": field.source,
-                "confidence": float(field.confidence_score),
-                "updated_at": field.updated_at
-            })
-        
-        return {
-            "session_id": session_id,
-            "status": session.status.value,
-            "started_at": session.started_at,
-            "updated_at": session.updated_at,
-            "metadata": session.metadata,
-            "user": {
-                "telegram_id": user.telegram_id,
-                "name": user.name,
-                "username": user.username
-            } if user else None,
-            "onboarding_fields": field_dict,
-            "recent_messages": [
-                {
-                    "id": msg.id,
-                    "sender": msg.sender,
-                    "content": msg.content,
-                    "timestamp": msg.timestamp,
-                    "intent": msg.intent,
-                    "metadata": msg.metadata
-                }
-                for msg in messages
-            ]
-        }
 
     def get_next_onboarding_prompt(self, session_id: int) -> Optional[str]:
         """Get the next unanswered onboarding prompt"""

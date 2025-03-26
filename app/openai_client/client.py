@@ -211,25 +211,62 @@ class OpenAIClient:
             logger.error(f"Error analyzing context reference: {str(e)}")
             return False, [], False, False
 
-    async def classify_intent(self, message: str, context: Dict) -> str:
-        """Classify the intent of a message using GPT-4"""
-        # Get the prompt template
-        prompt_template = INTENT_PROMPTS["intent_classification"]
+    async def classify_intent(self, message: str, context: Dict) -> Dict[str, Any]:
+        """Classify the intent(s) of a message using GPT-4.
+        
+        Returns a dict containing:
+        - primary_intent: The most confident intent
+        - all_intents: List of all detected intents with confidence scores
+        - conversation_context: Any relevant conversation-level context
+        """
+        try:
+            # Get the prompt template
+            prompt_template = INTENT_PROMPTS["intent_classification"]
+                
+            # Format the prompt with context
+            context_str = json.dumps(context, indent=2) if context else "{}"
+            prompt = prompt_template.replace("{context}", context_str).replace("{message}", message)
             
-        # Format the prompt
-        prompt = prompt_template.format(
-            message=message,
-            context=json.dumps(context, indent=2)
-        )
-        
-        # Call GPT-4 with the prompt
-        response = await self.client.chat.completions.create(
-            model="gpt-4o-mini",
-            messages=[
-                {"role": "system", "content": prompt},
-                {"role": "user", "content": message}
-            ],
-            temperature=0.2  # Low temperature for more consistent classification
-        )
-        
-        return response.choices[0].message.content
+            # Call GPT-4 with the prompt
+            response = self.client.chat.completions.create(
+                model=self.model,
+                messages=[
+                    {"role": "system", "content": prompt}
+                ],
+                temperature=0.2  # Low temperature for more consistent classification
+            )
+            
+            # Parse the response
+            try:
+                result = json.loads(response.choices[0].message.content)
+                
+                # Ensure we have all required fields
+                if not isinstance(result.get("intents"), list):
+                    raise ValueError("Response missing intents array")
+                    
+                # Sort intents by confidence
+                intents = sorted(result["intents"], key=lambda x: x.get("confidence", 0), reverse=True)
+                
+                return {
+                    "primary_intent": intents[0]["intent"] if intents else "CASUAL_CHAT",
+                    "all_intents": intents,
+                    "conversation_context": result.get("conversation_context", {}),
+                    "reasoning": result.get("reasoning", "No reasoning provided")
+                }
+                
+            except Exception as e:
+                logger.error(f"Error parsing intent classification response: {str(e)}")
+                raise
+            
+        except Exception as e:
+            logger.error(f"Error classifying intent: {str(e)}")
+            return {
+                "primary_intent": "CASUAL_CHAT",
+                "all_intents": [{
+                    "intent": "CASUAL_CHAT",
+                    "confidence": 0.5,
+                    "reasoning": "Error in classification, defaulting to casual chat"
+                }],
+                "conversation_context": {},
+                "reasoning": f"Error occurred: {str(e)}"
+            }

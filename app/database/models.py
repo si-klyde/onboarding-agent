@@ -156,10 +156,13 @@ class OnboardingField(Base):
     updated_at = Column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
     confidence_score = Column(Numeric(3, 2))  # For answer quality
     
-    # Prevent exact duplicates
+    # Changed unique constraint to allow multiple values per field
     __table_args__ = (
-        UniqueConstraint('session_id', 'field_name', 'field_value', name='uix_field_value'),
+        UniqueConstraint('session_id', 'field_name', name='uix_field_name'),
     )
     
     # Relationship
-    session = relationship("ConversationSession", back_populates="onboarding_fields") 
+    session = relationship("ConversationSession", back_populates="onboarding_fields")
+    
+    def __repr__(self):
+        return f"<OnboardingField(session_id={self.session_id}, field_name='{self.field_name}', value='{self.field_value}')>" 
