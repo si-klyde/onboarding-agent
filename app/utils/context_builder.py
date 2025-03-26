@@ -6,6 +6,7 @@ from datetime import datetime
 from ..database.models import ConversationStatus
 from ..prompts.onboarding import (
     ONBOARDING_SEQUENCE,
+    ONBOARDING_FIELDS,
     get_field,
     get_required_fields,
     get_array_fields,
@@ -195,6 +196,10 @@ class ContextBuilder:
             "field_history": {},
             "metadata": {}
         }
+
+    def get_field_config(self, field_name: str) -> Optional[Dict[str, Any]]:
+        """Get the configuration for a specific field from ONBOARDING_FIELDS."""
+        return ONBOARDING_FIELDS.get(field_name)
 
     async def build_context(self, session_id: Union[str, int]) -> Dict[str, Any]:
         """Build unified context for the current conversation"""

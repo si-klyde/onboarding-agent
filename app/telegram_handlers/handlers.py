@@ -107,30 +107,19 @@ class TelegramHandlers:
             )
             logger.info(f"📝 Extracted information: {extracted_info}")
             
-            # Update any extracted information
+            # Update fields if information was extracted
             if extracted_info:
-                logger.info(f"✏️ Updating onboarding information: {extracted_info}")
-                for field, value in extracted_info.items():
-                    # Update the field in unified context
-                    if self.context_builder.update_field_value(unified_context, field, value):
-                        # If field was updated in context, update database
-                        self.db.update_onboarding_field(
-                            session_id=session.id,
-                            field_name=field,
-                            field_value=value,
-                            source="user"
-                        )
-                        
-                        # Special handling for name field
-                        if field == "name":
-                            logger.info(f"👤 Found name field with value: {value}")
-                            if db_user.name != value:
-                                db_user = self.db.get_or_create_user(
-                                    telegram_id=str(user.id),
-                                    username=user.username,
-                                    name=value
-                                )
-                                logger.info(f"✅ Updated user {user.id} name to: {value}")
+                for field_name, value in extracted_info.items():
+                    # Check if onboarding is complete
+                    is_complete = unified_context.onboarding_progress.completion_status.get("all_fields_gathered", False)
+                    
+                    # Only allow updates if:
+                    # 1. Onboarding is not complete, or
+                    # 2. Field is an array field (can have multiple values)
+                    field_config = self.context_builder.get_field_config(field_name)
+                    if not is_complete or (field_config and field_config.get("is_array", False)):
+                        if self.context_builder.update_field_value(unified_context, field_name, value):
+                            logger.info(f"✅ Updated field: {field_name}")
                 
                 # If we successfully updated the current field, move to the next field
                 if current_field and current_field in extracted_info:
@@ -144,8 +133,31 @@ class TelegramHandlers:
                         next_question = self.db.get_next_onboarding_prompt(session.id)
                         logger.info(f"📝 Next question will be: {next_question}")
                     else:
-                        logger.info("✅ No more fields in sequence")
-                        self.db.complete_session(session.id)
+                        logger.info("✅ All required fields gathered")
+                        # Update metadata to indicate completion but keep session active
+                        self.db.update_session_metadata(
+                            session_id=session.id,
+                            metadata={
+                                "current_field": None,
+                                "completion_status": {
+                                    "all_fields_gathered": True,
+                                    "completion_message_sent": False  # Flag to track if we've sent the completion message
+                                }
+                            }
+                        )
+                        # Add a completion message to the context
+                        completion_message = (
+                            "Great! I've gathered all the required information for your onboarding. "
+                            "Feel free to continue chatting with me - I'm always happy to learn more about you "
+                            "and help with any questions you might have!"
+                        )
+                        self.db.add_message(
+                            session_id=session.id,
+                            sender="bot",
+                            content=completion_message
+                        )
+                        await update.message.reply_text(completion_message)
+                        return  # Return early to avoid duplicate messages
             else:
                 logger.info("ℹ️ No information extracted from message")
             
@@ -164,44 +176,6 @@ class TelegramHandlers:
                 )
             )
             
-            # Check if bot's response contains any onboarding information
-            if is_asking_about_context:
-                logger.info(f"✅ User is asking about context, checking bot response for onboarding information... Referenced fields: {referenced_fields}")
-                logger.info(f"📝 Context details - Clarification: {is_clarification}, Difficulty: {is_difficulty}")
-                
-                # Only process bot response for referenced fields
-                bot_extracted_info = await self.openai_client.process_onboarding_response(
-                    message=bot_response,
-                    context=unified_context,
-                    fields_to_extract=referenced_fields
-                )
-                
-                # Update any information from bot's response
-                if bot_extracted_info:
-                    logger.info(f"✏️ Updating onboarding information from bot response: {bot_extracted_info}")
-                    for field, value in bot_extracted_info.items():
-                        if self.context_builder.update_field_value(unified_context, field, value):
-                            # If field was updated in context, update database
-                            self.db.update_onboarding_field(
-                                session_id=session.id,
-                                field_name=field,
-                                field_value=value,
-                                source="bot"
-                            )
-                            
-                            # Special handling for name field
-                            if field == "name":
-                                logger.info(f"👤 Found name field in bot response: {value}")
-                                if db_user.name != value:
-                                    db_user = self.db.get_or_create_user(
-                                        telegram_id=str(user.id),
-                                        username=user.username,
-                                        name=value
-                                    )
-                                    logger.info(f"✅ Updated user {user.id} name to: {value}")
-            else:
-                logger.info("ℹ️ User is not asking about context, skipping bot response processing")
-            
             # Store bot's response
             self.db.add_message(
                 session_id=session.id,
@@ -214,10 +188,6 @@ class TelegramHandlers:
             
             # Update user's last active time
             self.db.update_user_last_active(db_user.telegram_id)
-            
-            # Check if onboarding is complete
-            if not unified_context.onboarding_progress.missing_fields:
-                self.db.complete_session(session.id)
             
         except Exception as e:
             logger.error(f"❌ Error processing message: {e}")
