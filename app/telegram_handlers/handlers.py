@@ -98,8 +98,10 @@ class TelegramHandlers:
             )
             
             # Process message for any onboarding information
-            logger.info("🔍 Processing message for onboarding information...")
+            logger.info(f"🤔 Processing message: '{user_message[:50]}...'")
             current_field = unified_context.onboarding_progress.current_field
+            if current_field:
+                logger.info(f"🎯 Current field: {current_field}")
             
             # Only process user messages for onboarding information
             if user_message:  # This is a user message
@@ -108,10 +110,11 @@ class TelegramHandlers:
                     context=unified_context,
                     fields_to_extract=[current_field] if current_field else None
                 )
-                logger.info(f"📝 Extracted information: {extracted_info}")
                 
-                # Update fields if information was extracted
                 if extracted_info:
+                    logger.info(f"✨ Extracted: {', '.join(extracted_info.keys())}")
+                    
+                    # Update fields if information was extracted
                     for field_name, value in extracted_info.items():
                         # Check if onboarding is complete
                         is_complete = unified_context.onboarding_progress.completion_status.get("all_fields_gathered", False)
@@ -129,21 +132,21 @@ class TelegramHandlers:
                                 source="user",
                                 confidence_score=0.9  # High confidence for direct statements
                             ):
-                                logger.info(f"✅ Updated field: {field_name}")
+                                logger.info(f"💾 Updated {field_name}")
                 
                     # If we successfully updated the current field, move to the next field
                     if current_field and current_field in extracted_info:
                         next_field = self.context_builder.get_next_field(unified_context)
                         if next_field:
-                            logger.info(f"🔄 Moving to next field: {next_field}")
+                            logger.info(f"⏭️ Next field: {next_field}")
                             self.db.update_session_metadata(
                                 session_id=session.id,
                                 metadata={"current_field": next_field}
                             )
                             next_question = self.db.get_next_onboarding_prompt(session.id)
-                            logger.info(f"📝 Next question will be: {next_question}")
+                            logger.info(f"❓ Next question: {next_question}")
                         else:
-                            logger.info("✅ All required fields gathered")
+                            logger.info("🎉 Onboarding complete!")
                             # Update metadata to indicate completion but keep session active
                             self.db.update_session_metadata(
                                 session_id=session.id,
@@ -151,7 +154,7 @@ class TelegramHandlers:
                                     "current_field": None,
                                     "completion_status": {
                                         "all_fields_gathered": True,
-                                        "completion_message_sent": False  # Flag to track if we've sent the completion message
+                                        "completion_message_sent": False
                                     }
                                 }
                             )
@@ -169,22 +172,25 @@ class TelegramHandlers:
                             await update.message.reply_text(completion_message)
                             return  # Return early to avoid duplicate messages
             else:
-                logger.info("ℹ️ Skipping onboarding extraction for bot message")
+                logger.info("⏭️ Skipping extraction (bot message)")
             
             # Generate conversational response
+            logger.info("💭 Generating response...")
             bot_response = await self.openai_client.process_message(
                 user_message,
                 context=unified_context
             )
             
             # Check if user is asking about previous context
-            logger.info("🔍 Checking if user is asking about previous context...")
+            logger.info("🔍 Checking context reference...")
             is_asking_about_context, referenced_fields, is_clarification, is_difficulty = (
                 await self.openai_client.is_asking_about_context(
                     message=user_message,
                     context=unified_context
                 )
             )
+            if is_asking_about_context:
+                logger.info(f"📚 Referenced fields: {', '.join(referenced_fields)}")
             
             # Store bot's response
             self.db.add_message(
@@ -200,7 +206,7 @@ class TelegramHandlers:
             self.db.update_user_last_active(db_user.telegram_id)
             
         except Exception as e:
-            logger.error(f"❌ Error processing message: {e}")
+            logger.error(f"❌ Error: {str(e)}")
             await update.message.reply_text(
                 "I apologize, but I encountered an error processing your message. Please try again."
             ) 

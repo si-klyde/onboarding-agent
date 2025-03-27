@@ -136,7 +136,7 @@ class DatabaseClient:
             if not field_config:
                 logger.error(f"Invalid field name: {field_name}")
                 return None
-                
+            
             # Handle array fields
             if field_config["is_array"]:
                 if isinstance(field_value, str):
@@ -292,8 +292,8 @@ class DatabaseClient:
             for field_name in ONBOARDING_SEQUENCE:
                 field_config = get_field(field_name)
                 if not field_config["optional"] and field_name not in answered_fields:
-                    logger.info(f"Found next unanswered field: {field_name}")
-                    return field_config["question"]
+                            logger.info(f"Found next unanswered field: {field_name}")
+                            return field_config["question"]
             
             logger.info("No more unanswered required fields found")
             return None
@@ -410,8 +410,8 @@ class DatabaseClient:
         """Update session metadata"""
         session = self.session.query(ConversationSession).filter(
             ConversationSession.id == session_id
-        ).first()
-        
+            ).first()
+            
         if session:
             session.metadata.update(metadata)
             session.updated_at = datetime.utcnow()

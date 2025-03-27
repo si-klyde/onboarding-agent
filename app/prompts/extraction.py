@@ -6,10 +6,15 @@ EXTRACTION_PROMPTS = {
     Required fields and their extraction rules:
     
     1. name:
-    - Extract ONLY the actual name (first name and optionally last name)
+    - Extract ONLY the actual name (first name and optionally last name) when the user is introducing themselves
     - Remove any extra words or titles
     - If someone provides a nickname or preferred name, use that
     - If unsure about the name, do not include the name field
+    - DO NOT extract names from:
+      * Bot acknowledgments (e.g., "nice to meet you too Jina")
+      * References to other people
+      * General mentions of names in conversation
+    - Only extract name when it's clear the user is introducing themselves
     
     2. story:
     - Extract information about the user's background, journey, or experiences
