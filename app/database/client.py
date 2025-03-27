@@ -239,7 +239,7 @@ class DatabaseClient:
                 "status": session.status.value,
                 "started_at": session.started_at,
                 "updated_at": session.updated_at,
-                "metadata": session.metadata,
+                "metadata": session.session_metadata,
                 "user": {
                     "telegram_id": user.telegram_id,
                     "name": user.name,
@@ -248,16 +248,17 @@ class DatabaseClient:
                 "onboarding_fields": field_dict,
                 "recent_messages": [
                     {
-                        "id": msg.id,
+                        "message_id": msg.id,
                         "sender": msg.sender,
                         "content": msg.content,
                         "timestamp": msg.timestamp,
                         "intent": msg.intent,
-                        "metadata": msg.message_metadata if isinstance(msg.message_metadata, dict) else {}
+                        "message_metadata": msg.message_metadata if isinstance(msg.message_metadata, dict) else {}
                     }
                     for msg in messages
                 ]
             }
+            
         except Exception as e:
             logger.error(f"Error getting session context: {str(e)}")
             return {}

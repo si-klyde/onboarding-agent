@@ -289,3 +289,90 @@ class OpenAIClient:
                 "conversation_context": {},
                 "reasoning": f"Error occurred: {str(e)}"
             }
+
+    async def evaluate_message(self, message: str, prompt: str, context: Dict) -> Dict[str, Any]:
+        """Evaluate a message against a specific field using GPT-4.
+        
+        Args:
+            message: The message to evaluate
+            prompt: The evaluation prompt
+            context: Additional context for evaluation
+            
+        Returns:
+            Dict containing:
+            - evaluation: Dict with score, confidence, reasoning, and extracted_value
+            - context: Any relevant context from the evaluation
+        """
+        try:
+            # Call GPT-4 with the prompt
+            response = self.client.chat.completions.create(
+                model=self.model,
+                messages=[
+                    {"role": "system", "content": prompt}
+                ],
+                temperature=0.2  # Low temperature for more consistent evaluation
+            )
+            
+            # Parse the response
+            try:
+                content = response.choices[0].message.content
+                logger.info(f"Raw evaluation response: {content}")
+                
+                # Try to find JSON in the response
+                start_idx = content.find('{')
+                end_idx = content.rfind('}')
+                if start_idx >= 0 and end_idx > start_idx:
+                    json_str = content[start_idx:end_idx + 1]
+                    result = json.loads(json_str)
+                else:
+                    logger.error("No JSON found in response")
+                    return {
+                        "evaluation": {
+                            "score": 0.0,
+                            "confidence": 0.0,
+                            "reasoning": "Failed to parse response",
+                            "extracted_value": None
+                        }
+                    }
+                
+                # Validate and normalize the result
+                evaluation = {
+                    "score": float(result.get("score", 0.0)),
+                    "confidence": float(result.get("confidence", 0.0)),
+                    "reasoning": str(result.get("reasoning", "No reasoning provided")),
+                    "extracted_value": result.get("extracted_value")
+                }
+                
+                # Clamp scores between 0 and 1
+                evaluation["score"] = max(0.0, min(1.0, evaluation["score"]))
+                evaluation["confidence"] = max(0.0, min(1.0, evaluation["confidence"]))
+                
+                logger.info(f"Message evaluation: score={evaluation['score']:.2f}, confidence={evaluation['confidence']:.2f}")
+                logger.info(f"Reasoning: {evaluation['reasoning']}")
+                
+                return {
+                    "evaluation": evaluation,
+                    "context": context
+                }
+                
+            except json.JSONDecodeError as e:
+                logger.error(f"Error parsing evaluation response: {str(e)}")
+                return {
+                    "evaluation": {
+                        "score": 0.0,
+                        "confidence": 0.0,
+                        "reasoning": "Failed to parse response",
+                        "extracted_value": None
+                    }
+                }
+            
+        except Exception as e:
+            logger.error(f"Error in message evaluation: {str(e)}")
+            return {
+                "evaluation": {
+                    "score": 0.0,
+                    "confidence": 0.0,
+                    "reasoning": f"Error during evaluation: {str(e)}",
+                    "extracted_value": None
+                }
+            }
