@@ -7,14 +7,15 @@ from ..database.models import get_db, ConversationStatus
 from ..prompts.onboarding import ONBOARDING_FIELDS
 from ..utils.context_builder import ContextBuilder
 from ..utils.vector_store import VectorStore
+from datetime import datetime
 
 logger = logging.getLogger(__name__)
 
 class TelegramHandlers:
-    def __init__(self, openai_client: OpenAIClient, vector_store: VectorStore = None):
+    def __init__(self, openai_client: OpenAIClient, vector_store: VectorStore = None, db_client: DatabaseClient = None):
         self.openai_client = openai_client
         self.session = next(get_db())
-        self.db = DatabaseClient(self.session)
+        self.db = db_client or DatabaseClient(self.session)
         self.vector_store = vector_store or VectorStore()  # Use provided instance or create new
         self.context_builder = ContextBuilder(self.db)
 
@@ -175,6 +176,52 @@ class TelegramHandlers:
                             return  # Return early to avoid duplicate messages
             else:
                 logger.info("⏭️ Skipping extraction (bot message)")
+            
+            # Get additional context from Grok
+            logger.info("🤖 Querying Grok for additional context...")
+            try:
+                # Convert context to serializable format
+                serializable_context = {
+                    "conversation_id": context_dict["conversation_id"],
+                    "state": context_dict["state"].value if hasattr(context_dict["state"], "value") else str(context_dict["state"]),
+                    "created_at": context_dict["created_at"].isoformat() if hasattr(context_dict["created_at"], "isoformat") else str(context_dict["created_at"]),
+                    "updated_at": context_dict["updated_at"].isoformat() if hasattr(context_dict["updated_at"], "isoformat") else str(context_dict["updated_at"]),
+                    "user": context_dict["user"],
+                    "onboarding_progress": context_dict["onboarding_progress"],
+                    "recent_messages": [
+                        {
+                            "message_id": msg["message_id"],
+                            "sender": msg["sender"],
+                            "content": msg["content"],
+                            "timestamp": msg["timestamp"].isoformat() if hasattr(msg["timestamp"], "isoformat") else str(msg["timestamp"]),
+                            "order_index": msg["order_index"]
+                        }
+                        for msg in context_dict["recent_messages"]
+                    ]
+                }
+                
+                # Query Grok directly
+                grok_response = await self.db.knowledge_base.grok_client.query(
+                    query=user_message,
+                    context=serializable_context,
+                    temperature=0.7,
+                    max_tokens=1000
+                )
+                
+                if grok_response and grok_response.get("text"):
+                    logger.info("✨ Received Grok response")
+                    await self.context_builder.add_grok_response(unified_context, {
+                        "id": f"grok_{datetime.now().strftime('%Y%m%d_%H%M%S')}_{hash(user_message)}",
+                        "text": grok_response["text"],
+                        "metadata": {
+                            "source": "grok_api",
+                            "query": user_message,
+                            "timestamp": datetime.now().isoformat(),
+                            "context": serializable_context
+                        }
+                    })
+            except Exception as e:
+                logger.error(f"❌ Error getting Grok response: {str(e)}")
             
             # Generate conversational response
             logger.info("💭 Generating response...")

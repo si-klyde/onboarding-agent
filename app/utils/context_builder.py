@@ -19,6 +19,14 @@ import logging
 logger = logging.getLogger(__name__)
 
 @dataclass
+class GrokResponse:
+    """Represents a Grok API response with metadata."""
+    id: str
+    text: str
+    metadata: Dict[str, Any]
+    timestamp: datetime
+
+@dataclass
 class UserContext:
     """User information context."""
     telegram_id: str
@@ -78,6 +86,7 @@ class UnifiedContext:
     user: UserContext
     onboarding_progress: OnboardingProgress
     recent_messages: List[MessageContext] = field(default_factory=list)
+    current_grok_response: Optional[GrokResponse] = None  # Only store current response
 
     @property
     def formatted_history(self) -> List[str]:
@@ -106,6 +115,14 @@ class UnifiedContext:
             prompt_parts.extend([
                 "Previous conversation:",
                 *self.formatted_history,
+                ""
+            ])
+
+        # Add current Grok response if available
+        if self.current_grok_response:
+            prompt_parts.extend([
+                "Additional context from Grok:",
+                f"- {self.current_grok_response.text}",
                 ""
             ])
 
@@ -177,7 +194,13 @@ class UnifiedContext:
                     "order_index": msg.order_index
                 }
                 for msg in self.recent_messages
-            ]
+            ],
+            "current_grok_response": {
+                "id": self.current_grok_response.id,
+                "text": self.current_grok_response.text,
+                "metadata": self.current_grok_response.metadata,
+                "timestamp": self.current_grok_response.timestamp.isoformat()
+            } if self.current_grok_response else None
         }
 
 class ContextBuilder:
@@ -195,7 +218,8 @@ class ContextBuilder:
             "current_field": None,
             "field_history": {},
             "metadata": {},
-            "rag_context": []  # New field for RAG results
+            "rag_context": [],
+            "current_grok_response": None  # Only store current response
         }
 
     def get_field_config(self, field_name: str) -> Optional[Dict[str, Any]]:
@@ -297,7 +321,8 @@ class ContextBuilder:
             "current_field": None,
             "field_history": {},
             "metadata": {},
-            "rag_context": []
+            "rag_context": [],
+            "current_grok_response": None
         }
         logger.info("Context cleared")
 
@@ -361,6 +386,17 @@ class ContextBuilder:
             for msg in raw_context.get("recent_messages", [])
         ]
 
+        # Process current Grok response if available
+        current_grok_response = None
+        if raw_context.get("current_grok_response"):
+            response_data = raw_context["current_grok_response"]
+            current_grok_response = GrokResponse(
+                id=response_data["id"],
+                text=response_data["text"],
+                metadata=response_data["metadata"],
+                timestamp=response_data["timestamp"]
+            )
+
         return UnifiedContext(
             conversation_id=raw_context["conversation_id"],
             state=raw_context["state"],
@@ -368,7 +404,8 @@ class ContextBuilder:
             updated_at=raw_context["updated_at"],
             user=user,
             onboarding_progress=onboarding_progress,
-            recent_messages=messages
+            recent_messages=messages,
+            current_grok_response=current_grok_response
         )
 
     def update_field_value(self, context: UnifiedContext, field_name: str, 
@@ -456,6 +493,39 @@ class ContextBuilder:
             for doc in retrieved_docs
         ]
 
+    async def add_grok_response(self, context: UnifiedContext, grok_response: Dict[str, Any]) -> None:
+        """Add a Grok response to the context.
+        
+        Args:
+            context: The current unified context
+            grok_response: The response from the Grok API
+        """
+        try:
+            # Create GrokResponse object
+            response = GrokResponse(
+                id=grok_response["id"],
+                text=grok_response["text"],
+                metadata=grok_response["metadata"],
+                timestamp=datetime.fromisoformat(grok_response["metadata"]["timestamp"])
+            )
+            
+            # Update current response
+            context.current_grok_response = response
+            
+            # Update the context dictionary
+            self.context["current_grok_response"] = {
+                "id": response.id,
+                "text": response.text,
+                "metadata": response.metadata,
+                "timestamp": response.timestamp.isoformat()
+            }
+            
+            logger.info(f"Added Grok response to context: {response.id}")
+            
+        except Exception as e:
+            logger.error(f"Error adding Grok response to context: {str(e)}")
+            raise
+
     def build_prompt_context(self) -> str:
         """Build a formatted context string for prompts."""
         prompt_parts = []
@@ -474,6 +544,14 @@ class ContextBuilder:
                 "Relevant retrieved information:",
                 *[f"- {doc['content']} (Source: {doc['source']})" 
                   for doc in self.context["rag_context"]],
+                ""
+            ])
+
+        # Add current Grok response if available
+        if self.context.get("current_grok_response"):
+            prompt_parts.extend([
+                "Additional context from Grok:",
+                f"- {self.context['current_grok_response']['text']}",
                 ""
             ])
 

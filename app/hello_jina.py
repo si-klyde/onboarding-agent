@@ -79,8 +79,8 @@ def main():
         logger.info("🧹 Cleaning up duplicate conversations...")
         # db_client.cleanup_duplicate_conversations()  # Removed as not implemented yet
         
-        # Initialize Telegram handlers with vector store
-        telegram_handlers = TelegramHandlers(openai_client, vector_store)
+        # Initialize Telegram handlers with vector store and database client
+        telegram_handlers = TelegramHandlers(openai_client, vector_store, db_client)
         
         # Create the Application and pass it your bot's token
         logger.info("🔄 Initializing Telegram bot...")

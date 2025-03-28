@@ -15,12 +15,14 @@ from ..prompts.onboarding import (
     get_array_fields,
     get_single_fields
 )
+from ..knowledge.knowledge_base import KnowledgeBase
 
 logger = logging.getLogger(__name__)
 
 class DatabaseClient:
     def __init__(self, session: Session):
         self.session = session
+        self.knowledge_base = KnowledgeBase()
 
     def get_or_create_user(self, telegram_id: str, username: Optional[str] = None, name: Optional[str] = None) -> User:
         """Get existing user or create new one"""
@@ -446,4 +448,21 @@ class DatabaseClient:
 
     def get_session_fields(self, session_id: str) -> List[OnboardingField]:
         """Get onboarding fields for a session"""
-        return self.session.query(OnboardingField).filter(OnboardingField.session_id == session_id).all() 
+        return self.session.query(OnboardingField).filter(OnboardingField.session_id == session_id).all()
+
+    def get_session_grok_responses(self, session_id: int) -> List[Dict[str, Any]]:
+        """Get Grok responses for a session.
+        
+        Args:
+            session_id: The ID of the conversation session
+            
+        Returns:
+            List of Grok responses with their metadata
+        """
+        try:
+            # For now, just return an empty list since we're not storing responses
+            return []
+            
+        except Exception as e:
+            logger.error(f"Error retrieving Grok responses: {str(e)}")
+            return [] 

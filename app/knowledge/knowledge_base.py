@@ -9,13 +9,12 @@ import yaml
 from datetime import datetime
 import hashlib
 
-from ..utils.vector_store import VectorStore
 from ..utils.grok_client import GrokClient
 
 logger = logging.getLogger(__name__)
 
 class KnowledgeBase:
-    """Manages knowledge files and their integration with vector store."""
+    """Manages knowledge files and their integration with Grok."""
     
     def __init__(self, knowledge_dir: str = "app/knowledge"):
         """Initialize the knowledge base manager.
@@ -24,7 +23,6 @@ class KnowledgeBase:
             knowledge_dir: Directory containing knowledge files
         """
         self.knowledge_dir = Path(knowledge_dir)
-        self.vector_store = VectorStore()
         self.grok_client = GrokClient()
         self._ensure_knowledge_dir()
         
@@ -35,10 +33,6 @@ class KnowledgeBase:
     async def load_knowledge_files(self):
         """Load all knowledge files from the knowledge directory."""
         try:
-            # Clear existing documents from vector store
-            self.vector_store.vector_collection.delete(where={})
-            self.vector_store.keyword_collection.delete(where={})
-            
             # Load all files from knowledge directory
             for file_path in self.knowledge_dir.glob("**/*"):
                 if file_path.is_file() and file_path.suffix in ['.txt', '.md', '.json', '.yaml', '.yml']:
@@ -51,7 +45,7 @@ class KnowledgeBase:
             raise
             
     async def _process_knowledge_file(self, file_path: Path):
-        """Process a single knowledge file and add it to the vector store.
+        """Process a single knowledge file.
         
         Args:
             file_path: Path to the knowledge file
@@ -62,23 +56,6 @@ class KnowledgeBase:
             if not content:
                 return
                 
-            # Generate metadata
-            metadata = {
-                "source": str(file_path),
-                "file_type": file_path.suffix,
-                "last_modified": datetime.fromtimestamp(file_path.stat().st_mtime).isoformat(),
-                "category": str(file_path.parent.relative_to(self.knowledge_dir))
-            }
-            
-            # Add to vector store using upsert
-            await self.vector_store.upsert_document(
-                content=content,
-                metadata=metadata,
-                document_id=f"kb_{file_path.stem}",
-                chunk_size=1000,  # Configurable chunk size
-                overlap=100       # Configurable overlap
-            )
-            
             logger.info(f"Processed knowledge file: {file_path}")
             
         except Exception as e:
@@ -140,43 +117,44 @@ class KnowledgeBase:
     async def search_knowledge(self, 
                              query: str, 
                              n_results: int = 3,
-                             category: Optional[str] = None,
-                             vector_weight: float = 0.7) -> List[Dict[str, Any]]:
-        """Search the knowledge base using hybrid search.
+                             category: Optional[str] = None) -> List[Dict[str, Any]]:
+        """Search the knowledge base using Grok.
         
         Args:
             query: Search query
             n_results: Number of results to return
             category: Optional category filter
-            vector_weight: Weight for vector similarity (0-1)
             
         Returns:
-            List of relevant documents with combined scores
+            List of relevant documents
         """
-        metadata_filter = {"category": category} if category else None
-        return await self.vector_store.hybrid_search(
-            query=query,
-            n_results=n_results,
-            metadata_filter=metadata_filter,
-            vector_weight=vector_weight
-        )
-        
+        try:
+            # Query Grok directly
+            response = await self.grok_client.query(
+                query=query,
+                context={"category": category} if category else None,
+                temperature=0.7,
+                max_tokens=1000
+            )
+            
+            return [response] if response else []
+            
+        except Exception as e:
+            logger.error(f"Error searching knowledge base: {str(e)}")
+            return []
+            
     async def add_knowledge_file(self, 
                                content: str, 
                                filename: str,
                                category: str = "general",
-                               metadata: Optional[Dict[str, Any]] = None,
-                               chunk_size: int = 1000,
-                               overlap: int = 100) -> bool:
-        """Add a new knowledge file with hybrid search support.
+                               metadata: Optional[Dict[str, Any]] = None) -> bool:
+        """Add a new knowledge file.
         
         Args:
             content: File content
             filename: Name of the file
             category: Category for the knowledge
             metadata: Additional metadata
-            chunk_size: Size of text chunks
-            overlap: Overlap between chunks
             
         Returns:
             bool: True if successful
@@ -190,232 +168,9 @@ class KnowledgeBase:
             file_path = category_dir / filename
             file_path.write_text(content, encoding='utf-8')
             
-            # Add to vector store with hybrid support
-            doc_metadata = {
-                "source": str(file_path),
-                "file_type": file_path.suffix,
-                "category": category,
-                **(metadata or {})
-            }
-            
-            await self.vector_store.upsert_document(
-                content=content,
-                metadata=doc_metadata,
-                document_id=f"kb_{file_path.stem}",
-                chunk_size=chunk_size,
-                overlap=overlap
-            )
-            
             logger.info(f"Added knowledge file: {file_path}")
             return True
             
         except Exception as e:
             logger.error(f"Error adding knowledge file: {str(e)}")
             return False 
-
-    def _generate_grok_id(self, query: str, response: str) -> str:
-        """Generate a unique ID for a Grok query-response pair.
-        
-        Args:
-            query: The original query
-            response: The Grok response
-            
-        Returns:
-            str: Unique ID
-        """
-        # Create a hash of query and response
-        content = f"{query}:{response}".encode('utf-8')
-        return f"grok_{hashlib.md5(content).hexdigest()}"
-        
-    async def store_grok_response(self,
-                                query: str,
-                                response: str,
-                                metadata: Optional[Dict[str, Any]] = None) -> str:
-        """Store a Grok API query response in the knowledge base.
-        
-        Args:
-            query: The original query to Grok
-            response: The response from Grok
-            metadata: Additional metadata about the query/response
-            
-        Returns:
-            str: Document ID
-        """
-        try:
-            # Generate unique ID for this query-response pair
-            document_id = self._generate_grok_id(query, response)
-            
-            # Prepare content with query and response
-            content = f"Query: {query}\n\nResponse: {response}"
-            
-            # Prepare metadata
-            doc_metadata = {
-                "source": "grok_api",
-                "query": query,
-                "timestamp": datetime.utcnow().isoformat(),
-                "category": "grok_responses",
-                **(metadata or {})
-            }
-            
-            # Store in vector store
-            await self.vector_store.upsert_document(
-                content=content,
-                metadata=doc_metadata,
-                document_id=document_id,
-                chunk_size=1000,  # Smaller chunks for API responses
-                overlap=50        # Less overlap for API responses
-            )
-            
-            logger.info(f"Stored Grok response for query: {query[:50]}...")
-            return document_id
-            
-        except Exception as e:
-            logger.error(f"Error storing Grok response: {str(e)}")
-            raise
-            
-    async def get_grok_response(self, query: str) -> Optional[Dict[str, Any]]:
-        """Retrieve a previously stored Grok response for a query.
-        
-        Args:
-            query: The original query
-            
-        Returns:
-            Optional[Dict[str, Any]]: Stored response if found
-        """
-        try:
-            # Search for the query in stored responses using correct ChromaDB syntax
-            results = await self.vector_store.hybrid_search(
-                query=query,
-                n_results=1,
-                metadata_filter={
-                    "$and": [
-                        {"source": "grok_api"},
-                        {"category": "grok_responses"}
-                    ]
-                },
-                vector_weight=0.8  # Higher weight for semantic similarity
-            )
-            
-            if results and results[0]["score"] > 0.8:  # High confidence threshold
-                return results[0]
-            return None
-            
-        except Exception as e:
-            logger.error(f"Error retrieving Grok response: {str(e)}")
-            return None
-            
-    async def should_query_grok(self, query: str) -> bool:
-        """Determine if we should query Grok for this query.
-        
-        Args:
-            query: The query to check
-            
-        Returns:
-            bool: True if we should query Grok
-        """
-        try:
-            # Check if we have a recent, high-quality response
-            results = await self.vector_store.hybrid_search(
-                query=query,
-                n_results=1,
-                metadata_filter={
-                    "$and": [
-                        {"source": "grok_api"},
-                        {"category": "grok_responses"}
-                    ]
-                }
-            )
-            
-            if not results:
-                return True
-                
-            # Check if the stored response is recent (within last 24 hours)
-            stored_time = datetime.fromisoformat(results[0]["metadata"]["timestamp"])
-            age_hours = (datetime.utcnow() - stored_time).total_seconds() / 3600
-            
-            # Query Grok if:
-            # 1. Response is older than 24 hours
-            # 2. Response has low confidence score
-            return age_hours > 24 or results[0]["score"] < 0.7
-            
-        except Exception as e:
-            logger.error(f"Error checking Grok query necessity: {str(e)}")
-            return True  # Query Grok on error
-            
-    async def get_or_query_grok(self, 
-                               query: str,
-                               context: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
-        """Get stored response or query Grok if needed.
-        
-        Args:
-            query: The query to process
-            context: Optional context for the query
-            
-        Returns:
-            Dict[str, Any]: Response data
-        """
-        try:
-            # Check if we should query Grok
-            if await self.should_query_grok(query):
-                # Query Grok
-                response = await self.grok_client.query(
-                    query=query,
-                    context=context,
-                    temperature=0.7,
-                    max_tokens=1000
-                )
-                
-                # Store the response
-                await self.store_grok_response(
-                    query=query,
-                    response=response,
-                    metadata={
-                        "fresh": True,
-                        "context": context
-                    }
-                )
-                
-                return {
-                    "content": response,
-                    "source": "grok_api",
-                    "fresh": True
-                }
-            else:
-                # Get stored response
-                stored = await self.get_grok_response(query)
-                if stored:
-                    return {
-                        "content": stored["content"],
-                        "source": "knowledge_base",
-                        "fresh": False,
-                        "score": stored["score"]
-                    }
-                    
-            # Fallback to querying Grok
-            response = await self.grok_client.query(
-                query=query,
-                context=context,
-                temperature=0.7,
-                max_tokens=1000
-            )
-            await self.store_grok_response(query, response)
-            return {
-                "content": response,
-                "source": "grok_api",
-                "fresh": True
-            }
-            
-        except Exception as e:
-            logger.error(f"Error in get_or_query_grok: {str(e)}")
-            # Fallback to direct Grok query
-            response = await self.grok_client.query(
-                query=query,
-                context=context,
-                temperature=0.7,
-                max_tokens=1000
-            )
-            return {
-                "content": response,
-                "source": "grok_api",
-                "fresh": True
-            } 
