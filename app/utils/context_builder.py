@@ -194,7 +194,8 @@ class ContextBuilder:
             "conversation_history": [],
             "current_field": None,
             "field_history": {},
-            "metadata": {}
+            "metadata": {},
+            "rag_context": []  # New field for RAG results
         }
 
     def get_field_config(self, field_name: str) -> Optional[Dict[str, Any]]:
@@ -295,7 +296,8 @@ class ContextBuilder:
             "conversation_history": [],
             "current_field": None,
             "field_history": {},
-            "metadata": {}
+            "metadata": {},
+            "rag_context": []
         }
         logger.info("Context cleared")
 
@@ -436,3 +438,73 @@ class ContextBuilder:
             return None
         except ValueError:
             return context.onboarding_progress.missing_fields[0] if context.onboarding_progress.missing_fields else None 
+
+    async def add_rag_context(self, query: str, retrieved_docs: List[Dict[str, Any]]) -> None:
+        """Add retrieved documents from RAG to the context.
+        
+        Args:
+            query: The query that was used for retrieval
+            retrieved_docs: List of documents with their metadata and content
+        """
+        self.context["rag_context"] = [
+            {
+                "content": doc.get("content", ""),
+                "metadata": doc.get("metadata", {}),
+                "score": doc.get("score", 0.0),
+                "source": doc.get("source", "unknown")
+            }
+            for doc in retrieved_docs
+        ]
+
+    def build_prompt_context(self) -> str:
+        """Build a formatted context string for prompts."""
+        prompt_parts = []
+
+        # Add conversation history
+        if self.recent_messages:
+            prompt_parts.extend([
+                "Previous conversation:",
+                *self.formatted_history,
+                ""
+            ])
+
+        # Add RAG context if available
+        if self.context.get("rag_context"):
+            prompt_parts.extend([
+                "Relevant retrieved information:",
+                *[f"- {doc['content']} (Source: {doc['source']})" 
+                  for doc in self.context["rag_context"]],
+                ""
+            ])
+
+        # Add onboarding progress
+        prompt_parts.append("Information gathered so far:")
+        for field_name, field_value in self.onboarding_progress.fields.items():
+            if field_value.is_complete:
+                value = field_value.value
+                if field_value.is_array:
+                    value = ", ".join(value)
+                prompt_parts.append(f"- {field_name}: {value}")
+
+        # Add missing fields
+        missing_fields = self.onboarding_progress.missing_fields
+        if missing_fields:
+            prompt_parts.extend([
+                "",
+                "Priority fields to gather (but don't list to user):"
+            ])
+            for field in missing_fields:
+                field_config = get_field(field)
+                prompt_parts.append(f"- {field}: {field_config['question']}")
+
+            # Add specific guidance
+            if not self.get_field_value("name"):
+                prompt_parts.append(
+                    "\nSince we don't have their name yet, try to naturally ask for it if the conversation allows."
+                )
+            elif len(missing_fields) > 1:
+                prompt_parts.append(
+                    f"\nFocus on gathering information about their {missing_fields[0]} while keeping the conversation natural."
+                )
+
+        return "\n".join(prompt_parts) 

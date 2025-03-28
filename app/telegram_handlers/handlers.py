@@ -6,14 +6,16 @@ from ..database.client import DatabaseClient
 from ..database.models import get_db, ConversationStatus
 from ..prompts.onboarding import ONBOARDING_FIELDS
 from ..utils.context_builder import ContextBuilder
+from ..utils.vector_store import VectorStore
 
 logger = logging.getLogger(__name__)
 
 class TelegramHandlers:
-    def __init__(self, openai_client: OpenAIClient):
+    def __init__(self, openai_client: OpenAIClient, vector_store: VectorStore = None):
         self.openai_client = openai_client
         self.session = next(get_db())
         self.db = DatabaseClient(self.session)
+        self.vector_store = vector_store or VectorStore()  # Use provided instance or create new
         self.context_builder = ContextBuilder(self.db)
 
     async def start(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
