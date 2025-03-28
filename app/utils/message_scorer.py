@@ -1,13 +1,13 @@
 """Message scoring system for evaluating message quality and relevance for field answers."""
 
 from dataclasses import dataclass
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Tuple, Union
 import logging
 from datetime import datetime
 
 from app.openai_client.client import OpenAIClient
-from app.prompts.onboarding import ONBOARDING_FIELDS, get_field
-from app.utils.context_builder import UnifiedContext, OnboardingProgress
+from app.prompts.onboarding import ONBOARDING_FIELDS, get_field, get_array_fields, get_single_fields
+from app.utils.context_builder import UnifiedContext, OnboardingProgress, FieldValue
 
 logger = logging.getLogger(__name__)
 
@@ -18,7 +18,8 @@ class MessageScore:
     score: float  # 0.0 to 1.0
     confidence: float  # 0.0 to 1.0
     reasoning: str
-    extracted_value: Optional[str] = None
+    extracted_value: Optional[Union[str, List[str]]] = None
+    is_array: bool = False
     timestamp: datetime = datetime.utcnow()
 
 class MessageScorer:
@@ -26,6 +27,8 @@ class MessageScorer:
     
     def __init__(self, openai_client: OpenAIClient):
         self.openai_client = openai_client
+        self.array_fields = set(get_array_fields())
+        self.single_fields = set(get_single_fields())
     
     async def score_message(self, 
                           message: str, 
@@ -99,12 +102,19 @@ class MessageScorer:
             # Parse response
             result = response.get("evaluation", {})
             
+            # Handle array vs single value fields
+            is_array = field_name in self.array_fields
+            extracted_value = result.get("extracted_value")
+            if is_array and isinstance(extracted_value, str):
+                extracted_value = [extracted_value]
+            
             return MessageScore(
                 field_name=field_name,
                 score=float(result.get("score", 0.0)),
                 confidence=float(result.get("confidence", 0.0)),
                 reasoning=result.get("reasoning", ""),
-                extracted_value=result.get("extracted_value")
+                extracted_value=extracted_value,
+                is_array=is_array
             )
             
         except Exception as e:

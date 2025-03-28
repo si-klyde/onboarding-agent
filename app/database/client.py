@@ -145,9 +145,21 @@ class DatabaseClient:
                     logger.error(f"Invalid value type for array field {field_name}")
                     return None
                     
-                # Store each value separately
+                # Get existing values for this field
+                existing_fields = self.session.query(OnboardingField).filter(
+                    OnboardingField.session_id == session_id,
+                    OnboardingField.field_name == field_name
+                ).all()
+                existing_values = {field.field_value for field in existing_fields}
+                
+                # Store only new values
                 fields = []
                 for value in field_value:
+                    # Skip if value already exists
+                    if value in existing_values:
+                        logger.info(f"Skipping duplicate value for field {field_name}: {value}")
+                        continue
+                        
                     field = OnboardingField(
                         session_id=session_id,
                         field_name=field_name,
@@ -157,8 +169,11 @@ class DatabaseClient:
                     )
                     self.session.add(field)
                     fields.append(field)
-                self.session.commit()
-                return fields[0] if fields else None
+                
+                if fields:
+                    self.session.commit()
+                    return fields[0]
+                return None
                 
             # Handle single value fields
             else:
@@ -173,6 +188,11 @@ class DatabaseClient:
                 ).first()
                 
                 if existing_field:
+                    # Skip if value is the same
+                    if existing_field.field_value == field_value:
+                        logger.info(f"Skipping duplicate value for field {field_name}: {field_value}")
+                        return existing_field
+                        
                     # Update existing field
                     existing_field.field_value = field_value
                     existing_field.source = source
@@ -239,7 +259,7 @@ class DatabaseClient:
                 "status": session.status.value,
                 "started_at": session.started_at,
                 "updated_at": session.updated_at,
-                "metadata": session.session_metadata,
+                "metadata": session.metadata,
                 "user": {
                     "telegram_id": user.telegram_id,
                     "name": user.name,
@@ -248,17 +268,16 @@ class DatabaseClient:
                 "onboarding_fields": field_dict,
                 "recent_messages": [
                     {
-                        "message_id": msg.id,
+                        "id": msg.id,
                         "sender": msg.sender,
                         "content": msg.content,
                         "timestamp": msg.timestamp,
                         "intent": msg.intent,
-                        "message_metadata": msg.message_metadata if isinstance(msg.message_metadata, dict) else {}
+                        "metadata": msg.message_metadata if isinstance(msg.message_metadata, dict) else {}
                     }
                     for msg in messages
                 ]
             }
-            
         except Exception as e:
             logger.error(f"Error getting session context: {str(e)}")
             return {}

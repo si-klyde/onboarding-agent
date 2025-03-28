@@ -15,6 +15,7 @@ from app.utils.context_builder import UnifiedContext
 from typing import Optional, Dict, Tuple, List, Any
 import json
 from app.prompts.intent import INTENT_PROMPTS
+from app.prompts.extraction_fields import build_extraction_prompt
 
 logger = logging.getLogger(__name__)
 
@@ -22,6 +23,14 @@ class OpenAIClient:
     def __init__(self, api_key: str):
         self.client = OpenAI(api_key=api_key)
         self.model = "gpt-4o-mini"
+        # Define token limits for different types of calls
+        self.token_limits = {
+            "intent_detection": 1000,  # Simple intent detection
+            "message_processing": 2000,  # General message processing
+            "onboarding_extraction": 2000,  # Field extraction
+            "context_analysis": 2000,  # Context analysis
+            "message_evaluation": 3000  # Detailed message evaluation
+        }
 
     async def detect_intent(self, message: str, context: UnifiedContext = None) -> str:
         """Detect if the message is onboarding-related or casual conversation."""
@@ -39,7 +48,7 @@ class OpenAIClient:
                     {"role": "system", "content": SYSTEM_PROMPTS["intent_detection"]},
                     {"role": "user", "content": f"{context_str}Current message: {message}"}
                 ],
-                max_tokens=500
+                max_tokens=self.token_limits["intent_detection"]
             )
             
             intent = response.choices[0].message.content.lower().strip()
@@ -94,7 +103,7 @@ class OpenAIClient:
                     {"role": "user", "content": message}
                 ],
                 temperature=0.7,
-                max_tokens=500
+                max_tokens=self.token_limits["message_processing"]
             )
             
             bot_response = response.choices[0].message.content
@@ -111,22 +120,15 @@ class OpenAIClient:
         try:
             logger.info(f"Processing message for onboarding information: '{message}'")
             
-            # Build the system prompt
-            system_prompt = EXTRACTION_PROMPTS["onboarding_info"]
+            # If no specific fields are requested, use missing fields from context
+            if not fields_to_extract:
+                fields_to_extract = context.onboarding_progress.missing_fields
             
-            # Add context about what we already know
-            completed_fields = context.onboarding_progress.completed_fields
-            if completed_fields:
-                system_prompt += "\n\nInformation we already have:\n"
-                for field in completed_fields:
-                    value = context.get_field_value(field)
-                    if isinstance(value, list):
-                        value = ", ".join(value)
-                    system_prompt += f"- {field}: {value}\n"
-            
-            # If fields_to_extract is specified, add it to the prompt
-            if fields_to_extract:
-                system_prompt += f"\nOnly extract information for these fields: {', '.join(fields_to_extract)}"
+            # Build the extraction prompt using our modular system
+            system_prompt = build_extraction_prompt(
+                fields_to_extract=fields_to_extract,
+                context=context.to_dict()
+            )
             
             response = self.client.chat.completions.create(
                 model=self.model,
@@ -135,7 +137,7 @@ class OpenAIClient:
                     {"role": "user", "content": message}
                 ],
                 temperature=0.3,  # Lower temperature for more focused extraction
-                max_tokens=500
+                max_tokens=self.token_limits["onboarding_extraction"]
             )
             
             # Parse the response as JSON
@@ -147,6 +149,7 @@ class OpenAIClient:
                         extracted_info = {k: v for k, v in extracted_info.items() if k in fields_to_extract}
                     
                     logger.info(f"Successfully extracted information: {extracted_info}")
+                    
                     # Extra validation for name field
                     if "name" in extracted_info:
                         name = extracted_info["name"].strip()
@@ -192,7 +195,7 @@ class OpenAIClient:
                     {"role": "user", "content": message}
                 ],
                 temperature=0.3,
-                max_tokens=500
+                max_tokens=self.token_limits["context_analysis"]
             )
             
             try:
@@ -310,7 +313,8 @@ class OpenAIClient:
                 messages=[
                     {"role": "system", "content": prompt}
                 ],
-                temperature=0.2  # Low temperature for more consistent evaluation
+                temperature=0.2,  # Low temperature for more consistent evaluation
+                max_tokens=self.token_limits["message_evaluation"]
             )
             
             # Parse the response
