@@ -177,62 +177,9 @@ class TelegramHandlers:
             else:
                 logger.info("⏭️ Skipping extraction (bot message)")
             
-            # Get additional context from Grok
-            logger.info("🤖 Querying Grok for additional context...")
-            try:
-                # Convert context to serializable format
-                serializable_context = {
-                    "conversation_id": context_dict["conversation_id"],
-                    "state": context_dict["state"].value if hasattr(context_dict["state"], "value") else str(context_dict["state"]),
-                    "created_at": context_dict["created_at"].isoformat() if hasattr(context_dict["created_at"], "isoformat") else str(context_dict["created_at"]),
-                    "updated_at": context_dict["updated_at"].isoformat() if hasattr(context_dict["updated_at"], "isoformat") else str(context_dict["updated_at"]),
-                    "user": context_dict["user"],
-                    "onboarding_progress": context_dict["onboarding_progress"],
-                    "recent_messages": [
-                        {
-                            "message_id": msg["message_id"],
-                            "sender": msg["sender"],
-                            "content": msg["content"],
-                            "timestamp": msg["timestamp"].isoformat() if hasattr(msg["timestamp"], "isoformat") else str(msg["timestamp"]),
-                            "order_index": msg["order_index"]
-                        }
-                        for msg in context_dict["recent_messages"]
-                    ]
-                }
-                
-                # Query Grok directly
-                grok_response = await self.db.knowledge_base.grok_client.query(
-                    query=user_message,
-                    context=serializable_context,
-                    temperature=0.7,
-                    max_tokens=1000
-                )
-                
-                if grok_response and grok_response.get("text"):
-                    logger.info("✨ Received Grok response")
-                    await self.context_builder.add_grok_response(unified_context, {
-                        "id": f"grok_{datetime.now().strftime('%Y%m%d_%H%M%S')}_{hash(user_message)}",
-                        "text": grok_response["text"],
-                        "metadata": {
-                            "source": "grok_api",
-                            "query": user_message,
-                            "timestamp": datetime.now().isoformat(),
-                            "context": serializable_context
-                        }
-                    })
-            except Exception as e:
-                logger.error(f"❌ Error getting Grok response: {str(e)}")
-            
-            # Generate conversational response
-            logger.info("💭 Generating response...")
-            bot_response = await self.openai_client.process_message(
-                user_message,
-                context=unified_context
-            )
-            
-            # Check if user is asking about previous context
+            # Get context analysis
             logger.info("🔍 Checking context reference...")
-            is_asking_about_context, referenced_fields, is_clarification, is_difficulty = (
+            is_asking_about_context, referenced_fields, is_clarification, is_difficulty, should_query_grok = (
                 await self.openai_client.is_asking_about_context(
                     message=user_message,
                     context=unified_context
@@ -240,6 +187,62 @@ class TelegramHandlers:
             )
             if is_asking_about_context:
                 logger.info(f"📚 Referenced fields: {', '.join(referenced_fields)}")
+            
+            # Get additional context from Grok only if needed
+            if should_query_grok:
+                logger.info("🤖 Querying Grok for additional context...")
+                try:
+                    # Convert context to serializable format
+                    serializable_context = {
+                        "conversation_id": context_dict["conversation_id"],
+                        "state": context_dict["state"].value if hasattr(context_dict["state"], "value") else str(context_dict["state"]),
+                        "created_at": context_dict["created_at"].isoformat() if hasattr(context_dict["created_at"], "isoformat") else str(context_dict["created_at"]),
+                        "updated_at": context_dict["updated_at"].isoformat() if hasattr(context_dict["updated_at"], "isoformat") else str(context_dict["updated_at"]),
+                        "user": context_dict["user"],
+                        "onboarding_progress": context_dict["onboarding_progress"],
+                        "recent_messages": [
+                            {
+                                "message_id": msg["message_id"],
+                                "sender": msg["sender"],
+                                "content": msg["content"],
+                                "timestamp": msg["timestamp"].isoformat() if hasattr(msg["timestamp"], "isoformat") else str(msg["timestamp"]),
+                                "order_index": msg["order_index"]
+                            }
+                            for msg in context_dict["recent_messages"]
+                        ]
+                    }
+                    
+                    # Query Grok directly
+                    grok_response = await self.db.knowledge_base.grok_client.query(
+                        query=user_message,
+                        context=serializable_context,
+                        temperature=0.7,
+                        max_tokens=1000
+                    )
+                    
+                    if grok_response and grok_response.get("text"):
+                        logger.info("✨ Received Grok response")
+                        await self.context_builder.add_grok_response(unified_context, {
+                            "id": f"grok_{datetime.now().strftime('%Y%m%d_%H%M%S')}_{hash(user_message)}",
+                            "text": grok_response["text"],
+                            "metadata": {
+                                "source": "grok_api",
+                                "query": user_message,
+                                "timestamp": datetime.now().isoformat(),
+                                "context": serializable_context
+                            }
+                        })
+                except Exception as e:
+                    logger.error(f"❌ Error getting Grok response: {str(e)}")
+            else:
+                logger.info("⏭️ Skipping Grok query - not needed for this message")
+            
+            # Generate conversational response
+            logger.info("💭 Generating response...")
+            bot_response = await self.openai_client.process_message(
+                user_message,
+                context=unified_context
+            )
             
             # Store bot's response
             self.db.add_message(

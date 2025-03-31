@@ -168,7 +168,7 @@ class OpenAIClient:
             logger.error(f"Error processing onboarding response: {str(e)}")
             return {}
 
-    async def is_asking_about_context(self, message: str, context: UnifiedContext) -> Tuple[bool, List[str], bool, bool]:
+    async def is_asking_about_context(self, message: str, context: UnifiedContext) -> Tuple[bool, List[str], bool, bool, bool]:
         """Analyze if the user is asking about or referencing previous context."""
         try:
             # Build context prompt
@@ -204,15 +204,16 @@ class OpenAIClient:
                     result["is_asking_about_context"],
                     result.get("referenced_fields", []),
                     result.get("is_clarification", False),
-                    result.get("is_difficulty", False)
+                    result.get("is_difficulty", False),
+                    result.get("should_query_grok", False)
                 )
             except Exception as e:
                 logger.error(f"Error parsing context analysis result: {str(e)}")
-                return False, [], False, False
+                return False, [], False, False, False
             
         except Exception as e:
             logger.error(f"Error analyzing context reference: {str(e)}")
-            return False, [], False, False
+            return False, [], False, False, False
 
     async def classify_intent(self, message: str, context: Dict) -> Dict[str, Any]:
         """Classify the intent(s) of a message using GPT-4.
