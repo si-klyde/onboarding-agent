@@ -9,7 +9,6 @@ from app.prompts.onboarding import (
     get_array_fields,
     get_single_fields
 )
-from app.prompts.extraction import EXTRACTION_PROMPTS
 from app.prompts.context import CONTEXT_PROMPTS
 from app.utils.context_builder import UnifiedContext
 from typing import Optional, Dict, Tuple, List, Any
