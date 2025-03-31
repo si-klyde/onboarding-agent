@@ -3,6 +3,7 @@ import logging
 import asyncio
 import signal
 import platform
+import sys
 from dotenv import load_dotenv
 from telegram import Update
 from telegram.ext import Application, CommandHandler, MessageHandler, filters
@@ -26,37 +27,118 @@ logger = logging.getLogger(__name__)
 # Initialize OpenAI client
 openai_client = OpenAIClient(api_key=os.getenv('OPENAI_API_KEY'))
 
+# Global variables for cleanup
+application = None
+db_client = None
+vector_store = None
+shutdown_event = None
+
+async def cleanup_resources():
+    """Clean up all resources before shutdown."""
+    logger.info("🧹 Cleaning up resources...")
+    try:
+        # Close database connection
+        if db_client:
+            logger.info("📊 Closing database connection...")
+            db_client.session.close()
+        
+        # VectorStore doesn't need explicit cleanup
+        if vector_store:
+            logger.info("📚 Vector store cleanup skipped (no explicit cleanup needed)")
+        
+        logger.info("✅ Resource cleanup complete")
+    except Exception as e:
+        logger.error(f"❌ Error during resource cleanup: {e}")
+
 async def shutdown(application: Application):
     """Handle graceful shutdown of the application."""
+    global shutdown_event
+    
     logger.info("🛑 Initiating graceful shutdown...")
     try:
-        await application.stop()
-        logger.info("✅ Application stopped successfully")
+        # Set shutdown event to prevent new tasks
+        if shutdown_event:
+            shutdown_event.set()
+        
+        # Stop accepting new updates
+        if application:
+            try:
+                # Stop the updater first
+                if application.updater:
+                    logger.info("🛑 Stopping updater...")
+                    await application.updater.stop()
+                
+                # Then stop the application
+                await application.stop()
+                logger.info("✅ Application stopped accepting updates")
+            except Exception as e:
+                logger.warning(f"⚠️ Error stopping application: {e}")
+        
+        # Clean up resources
+        await cleanup_resources()
+        
+        # Shutdown the application
+        if application:
+            try:
+                # Final shutdown of the application
+                await application.shutdown()
+                logger.info("✅ Application shutdown complete")
+            except Exception as e:
+                logger.warning(f"⚠️ Error during application shutdown: {e}")
+        
+        # Get the event loop
+        loop = asyncio.get_event_loop()
+        
+        # Cancel all running tasks except the current one
+        tasks = [t for t in asyncio.all_tasks(loop) if t is not asyncio.current_task(loop)]
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        
+        # Wait for all tasks to complete with timeout
+        if tasks:
+            logger.info(f"⏳ Waiting for {len(tasks)} tasks to complete...")
+            try:
+                await asyncio.wait_for(
+                    asyncio.gather(*tasks, return_exceptions=True),
+                    timeout=5.0  # 5 second timeout
+                )
+                logger.info("✅ All tasks completed")
+            except asyncio.TimeoutError:
+                logger.warning("⚠️ Some tasks did not complete within timeout")
+        
+        # Stop the event loop
+        logger.info("🛑 Stopping event loop...")
+        loop.stop()
+        
+        # Exit the process
+        logger.info("👋 Exiting application...")
+        if platform.system() == 'Windows':
+            os._exit(0)  # Use os._exit for Windows
+        else:
+            sys.exit(0)  # Use sys.exit for Linux/Unix
+        
     except Exception as e:
         logger.error(f"❌ Error during shutdown: {e}")
+        if platform.system() == 'Windows':
+            os._exit(1)
+        else:
+            sys.exit(1)
     finally:
-        await application.shutdown()
-        logger.info("✅ Application shutdown complete")
-
-def init_chroma_db():
-    """Initialize ChromaDB and ensure the data directory exists."""
-    try:
-        # Ensure data directory exists
-        chroma_path = os.getenv("CHROMA_DB_PATH", "./data/chroma_db")
-        Path(chroma_path).mkdir(parents=True, exist_ok=True)
-        
-        # Initialize VectorStore (this will create the collection if it doesn't exist)
-        logger.info("📚 Initializing ChromaDB...")
-        vector_store = VectorStore()
-        logger.info(f"✅ ChromaDB initialized successfully at {chroma_path}")
-        return vector_store
-    except Exception as e:
-        logger.error(f"❌ Error initializing ChromaDB: {str(e)}")
-        raise
+        # Ensure we exit even if there's an error
+        if platform.system() == 'Windows':
+            os._exit(1)
+        else:
+            sys.exit(1)
 
 def setup_signal_handlers(application: Application):
     """Set up signal handlers based on the platform and environment."""
+    global shutdown_event
+    
     try:
+        # Create shutdown event
+        shutdown_event = asyncio.Event()
+        
         # Check if we're running in a container
         is_container = os.path.exists('/.dockerenv')
         current_platform = platform.system()
@@ -72,7 +154,8 @@ def setup_signal_handlers(application: Application):
                 # Set up Windows-specific signal handlers
                 def signal_handler(signum, frame):
                     logger.info(f"Received signal {signum}")
-                    asyncio.create_task(shutdown(application))
+                    if not shutdown_event.is_set():
+                        asyncio.create_task(shutdown(application))
                 
                 # Register signal handlers for Windows
                 signal.signal(signal.SIGINT, signal_handler)
@@ -103,8 +186,26 @@ def setup_signal_handlers(application: Application):
         logger.warning(f"⚠️ Could not set up signal handlers: {e}")
         # Continue without signal handlers if setup fails
 
+def init_chroma_db():
+    """Initialize ChromaDB and ensure the data directory exists."""
+    try:
+        # Ensure data directory exists
+        chroma_path = os.getenv("CHROMA_DB_PATH", "./data/chroma_db")
+        Path(chroma_path).mkdir(parents=True, exist_ok=True)
+        
+        # Initialize VectorStore (this will create the collection if it doesn't exist)
+        logger.info("📚 Initializing ChromaDB...")
+        vector_store = VectorStore()
+        logger.info(f"✅ ChromaDB initialized successfully at {chroma_path}")
+        return vector_store
+    except Exception as e:
+        logger.error(f"❌ Error initializing ChromaDB: {str(e)}")
+        raise
+
 def main():
     """Start the bot."""
+    global application, db_client, vector_store, shutdown_event
+    
     try:
         # Initialize database
         logger.info("🗄️ Initializing database...")
@@ -123,11 +224,10 @@ def main():
 
         logger.info(f"🔑 Using Telegram token: {token[:5]}...{token[-5:]}")
         
-        # Initialize database client and clean up any duplicate conversations
+        # Initialize database client
         session = next(get_db())
         db_client = DatabaseClient(session)
-        logger.info("🧹 Cleaning up duplicate conversations...")
-        # db_client.cleanup_duplicate_conversations()  # Removed as not implemented yet
+        logger.info("✅ Database client initialized")
         
         # Initialize Telegram handlers with vector store and database client
         telegram_handlers = TelegramHandlers(openai_client, vector_store, db_client)
@@ -150,7 +250,13 @@ def main():
         
     except Exception as e:
         logger.error(f"❌ Failed to start bot: {str(e)}")
-        raise
+        # Ensure cleanup happens even if startup fails
+        if application:
+            asyncio.run(shutdown(application))
+        if platform.system() == 'Windows':
+            os._exit(1)
+        else:
+            sys.exit(1)
 
 if __name__ == '__main__':
     main()

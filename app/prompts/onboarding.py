@@ -5,6 +5,9 @@ It separates the configuration (field definitions, sequence) from the actual pro
 """
 
 from typing import Dict, Optional, TypedDict, List
+import json
+import os
+from pathlib import Path
 
 class OnboardingField(TypedDict):
     """Type definition for an onboarding field."""
@@ -14,84 +17,22 @@ class OnboardingField(TypedDict):
     optional: bool
     is_array: bool
 
-# Field definitions - pure configuration
-ONBOARDING_FIELDS: Dict[str, OnboardingField] = {
-    "name": {
-        "key": "name",
-        "question": "What is your name?",
-        "why": "Simple and direct; helps personalize the experience.",
-        "optional": False,
-        "is_array": False
-    },
-    
-    "story": {
-        "key": "story",
-        "question": "Share a brief overview of your background or journey. What experiences have brought you here?",
-        "why": "Provides context about their personal or professional journey.",
-        "optional": False,
-        "is_array": True
-    },
-    
-    "current_situation": {
-        "key": "current_situation",
-        "question": "What is your current role or situation? (For example, your job title, current project, or stage in your journey)",
-        "why": "Clarifies their current status and context.",
-        "optional": False,
-        "is_array": True
-    },
-    
-    "primary_goal": {
-        "key": "primary_goal",
-        "question": "What is your main objective or goal? What are you aiming to achieve right now?",
-        "why": "Identifies their top priority or ambition.",
-        "optional": False,
-        "is_array": False
-    },
-    
-    "available_resources": {
-        "key": "available_resources",
-        "question": "What resources or assets do you have available? (For example, skills, network, budget, tools, etc.)",
-        "why": "Identifies assets they can leverage.",
-        "optional": False,
-        "is_array": True
-    },
-    
-    "key_challenges": {
-        "key": "key_challenges",
-        "question": "What are the main challenges or obstacles you are facing right now?",
-        "why": "Identifies areas where support is needed.",
-        "optional": False,
-        "is_array": True
-    },
-    
-    "how_growgami_help": {
-        "key": "how_growgami_help",
-        "question": "How do you envision Growgami supporting you in achieving your goals or overcoming challenges?",
-        "why": "Identifies their expectations and needs.",
-        "optional": False,
-        "is_array": True
-    },
-    
-    "telegram_handle": {
-        "key": "telegram_handle",
-        "question": "If you'd like to stay connected, please share your Telegram username.",
-        "why": "Enables continued communication.",
-        "optional": True,
-        "is_array": False
-    }
-}
+def load_config() -> tuple[Dict[str, OnboardingField], List[str]]:
+    """Load onboarding configuration from config.json."""
+    try:
+        # Get the project root directory (where .env is located)
+        root_dir = Path(__file__).parent.parent.parent
+        config_path = root_dir / 'config.json'
+        
+        with open(config_path, 'r') as f:
+            config = json.load(f)
+            
+        return config['onboarding_fields'], config['onboarding_sequence']
+    except Exception as e:
+        raise RuntimeError(f"Failed to load onboarding configuration: {e}")
 
-# Define the sequence of fields
-ONBOARDING_SEQUENCE: List[str] = [
-    "name",
-    "story",
-    "current_situation",
-    "primary_goal",
-    "available_resources",
-    "key_challenges",
-    "how_growgami_help",
-    "telegram_handle"
-]
+# Load configuration from JSON
+ONBOARDING_FIELDS, ONBOARDING_SEQUENCE = load_config()
 
 def get_field(key: str) -> Optional[OnboardingField]:
     """Get the configuration for a specific field."""

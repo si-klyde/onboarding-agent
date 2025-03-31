@@ -1,0 +1,200 @@
+{
+    "onboarding_fields": {
+        "name": {
+            "key": "name",
+            "question": "What is your name?",
+            "why": "Simple and direct; helps personalize the experience.",
+            "optional": false,
+            "is_array": false
+        },
+        "story": {
+            "key": "story",
+            "question": "Share a brief overview of your background or journey. What experiences have brought you here?",
+            "why": "Provides context about their personal or professional journey.",
+            "optional": false,
+            "is_array": true
+        },
+        "current_situation": {
+            "key": "current_situation",
+            "question": "What is your current role or situation? (For example, your job title, current project, or stage in your journey)",
+            "why": "Clarifies their current status and context.",
+            "optional": false,
+            "is_array": true
+        },
+        "primary_goal": {
+            "key": "primary_goal",
+            "question": "What is your main objective or goal? What are you aiming to achieve right now?",
+            "why": "Identifies their top priority or ambition.",
+            "optional": false,
+            "is_array": false
+        },
+        "available_resources": {
+            "key": "available_resources",
+            "question": "What resources or assets do you have available? (For example, skills, network, budget, tools, etc.)",
+            "why": "Identifies assets they can leverage.",
+            "optional": false,
+            "is_array": true
+        },
+        "key_challenges": {
+            "key": "key_challenges",
+            "question": "What are the main challenges or obstacles you are facing right now?",
+            "why": "Identifies areas where support is needed.",
+            "optional": false,
+            "is_array": true
+        },
+        "how_growgami_help": {
+            "key": "how_growgami_help",
+            "question": "How do you envision Growgami supporting you in achieving your goals or overcoming challenges?",
+            "why": "Identifies their expectations and needs.",
+            "optional": false,
+            "is_array": true
+        },
+        "telegram_handle": {
+            "key": "telegram_handle",
+            "question": "If you'd like to stay connected, please share your Telegram username.",
+            "why": "Enables continued communication.",
+            "optional": true,
+            "is_array": false
+        }
+    },
+    "onboarding_sequence": [
+        "name",
+        "story",
+        "current_situation",
+        "primary_goal",
+        "available_resources",
+        "key_challenges",
+        "how_growgami_help",
+        "telegram_handle"
+    ],
+    "extraction_rules": {
+        "name": {
+            "description": "Extract the user's name when they are introducing themselves",
+            "rules": [
+                "Extract ONLY the actual name (first name and optionally last name) when the user is introducing themselves",
+                "Remove any extra words or titles",
+                "If someone provides a nickname or preferred name, use that",
+                "If unsure about the name, do not include the name field",
+                "DO NOT extract names from:",
+                "  * Bot acknowledgments (e.g., 'nice to meet you too Jina')",
+                "  * References to other people",
+                "  * General mentions of names in conversation",
+                "Only extract name when it's clear the user is introducing themselves"
+            ],
+            "examples": [
+                {
+                    "input": "Hey there! I'm Sarah and I've been working in tech for a while now",
+                    "output": "Sarah"
+                },
+                {
+                    "input": "My name is John Smith, but you can call me Johnny",
+                    "output": "Johnny"
+                }
+            ]
+        },
+        "story": {
+            "description": "Extract information about the user's background and journey",
+            "rules": [
+                "Extract information about the user's background, journey, or experiences",
+                "Look for any mentions of past experiences, education, career history, or life events",
+                "Include motivations and what led them to their current path",
+                "Focus on the narrative of their journey, regardless of how it's expressed"
+            ],
+            "examples": [
+                {
+                    "input": "I've been working in tech for a while now, started as a developer and moved into management",
+                    "output": "Career progression from developer to management in tech"
+                }
+            ]
+        },
+        "current_situation": {
+            "description": "Extract information about their current role and status",
+            "rules": [
+                "Extract information about their current role, status, or position",
+                "Look for any descriptions of what they're currently doing",
+                "Include current projects, studies, work, or life situation",
+                "Focus on present circumstances, regardless of how they're described"
+            ],
+            "examples": [
+                {
+                    "input": "Right now I'm focusing on building my own startup",
+                    "output": "Building a startup"
+                }
+            ]
+        },
+        "primary_goal": {
+            "description": "Extract their main objective or desired outcome",
+            "rules": [
+                "Extract their main objective or what they want to achieve",
+                "Look for any expressions of future aspirations or desired outcomes",
+                "Include both immediate and long-term goals",
+                "Focus on what they want to accomplish, regardless of how they express it"
+            ],
+            "examples": [
+                {
+                    "input": "I want to help others learn coding and break into tech",
+                    "output": "Help others learn coding and break into tech"
+                }
+            ]
+        },
+        "available_resources": {
+            "description": "Extract information about their skills and resources",
+            "rules": [
+                "Extract information about skills, tools, or resources they have",
+                "Look for any mentions of capabilities, knowledge, or assets",
+                "Include both tangible and intangible resources",
+                "Focus on what they can bring to their goals"
+            ],
+            "examples": [
+                {
+                    "input": "I have experience in Python and JavaScript, and a good network in the tech community",
+                    "output": ["Python and JavaScript skills", "Tech community network"]
+                }
+            ]
+        },
+        "key_challenges": {
+            "description": "Extract information about obstacles and difficulties",
+            "rules": [
+                "Extract information about obstacles or difficulties they're facing",
+                "Look for any expressions of problems or concerns",
+                "Include both current and anticipated challenges",
+                "Focus on what's holding them back or causing difficulty"
+            ],
+            "examples": [
+                {
+                    "input": "Finding it tough to get the word out about my startup",
+                    "output": "Marketing/getting word out about startup"
+                }
+            ]
+        },
+        "how_growgami_help": {
+            "description": "Extract information about how they think Growgami can assist them",
+            "rules": [
+                "Extract information about how they think Growgami can assist them",
+                "Look for any expressions of needs, requests, or expectations",
+                "Include both direct and indirect mentions of assistance needed",
+                "Focus on what kind of support they're looking for"
+            ],
+            "examples": [
+                {
+                    "input": "I need guidance on where to start with my project",
+                    "output": "Need guidance on project planning"
+                }
+            ]
+        },
+        "telegram_handle": {
+            "description": "Extract their Telegram username",
+            "rules": [
+                "Extract their Telegram username if mentioned",
+                "Look for any mentions of Telegram or @username format",
+                "Only include if explicitly provided"
+            ],
+            "examples": [
+                {
+                    "input": "You can reach me on Telegram at @johndoe",
+                    "output": "@johndoe"
+                }
+            ]
+        }
+    }
+} 
