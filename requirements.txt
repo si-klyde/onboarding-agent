@@ -11,6 +11,7 @@ greenlet==3.0.3  # Required by SQLAlchemy for async support
 asyncpg==0.29.0  # Async PostgreSQL driver
 
 # Vector Database
+numpy==1.26.2
 chromadb==0.4.22
 
 # Knowledge Base

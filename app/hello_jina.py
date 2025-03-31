@@ -2,6 +2,7 @@ import os
 import logging
 import asyncio
 import signal
+import platform
 from dotenv import load_dotenv
 from telegram import Update
 from telegram.ext import Application, CommandHandler, MessageHandler, filters
@@ -53,6 +54,55 @@ def init_chroma_db():
         logger.error(f"❌ Error initializing ChromaDB: {str(e)}")
         raise
 
+def setup_signal_handlers(application: Application):
+    """Set up signal handlers based on the platform and environment."""
+    try:
+        # Check if we're running in a container
+        is_container = os.path.exists('/.dockerenv')
+        current_platform = platform.system()
+        
+        if current_platform == 'Windows':
+            # Windows-specific signal handling
+            if not is_container:
+                logger.info("🖥️ Running on Windows - using Windows-specific signal handling")
+                # Windows uses a different event loop policy
+                loop = asyncio.ProactorEventLoop()
+                asyncio.set_event_loop(loop)
+                
+                # Set up Windows-specific signal handlers
+                def signal_handler(signum, frame):
+                    logger.info(f"Received signal {signum}")
+                    asyncio.create_task(shutdown(application))
+                
+                # Register signal handlers for Windows
+                signal.signal(signal.SIGINT, signal_handler)
+                signal.signal(signal.SIGTERM, signal_handler)
+                
+        else:
+            # Linux/Unix systems
+            logger.info("🐧 Running on Linux/Unix - using Unix signal handling")
+            loop = asyncio.get_event_loop()
+            
+            # Set up Unix signal handlers
+            for sig in (signal.SIGTERM, signal.SIGINT):
+                loop.add_signal_handler(
+                    sig,
+                    lambda s=sig: asyncio.create_task(shutdown(application))
+                )
+            
+            # Additional handling for SIGHUP if needed
+            if not is_container:  # Only in non-container environments
+                loop.add_signal_handler(
+                    signal.SIGHUP,
+                    lambda: asyncio.create_task(shutdown(application))
+                )
+        
+        logger.info(f"✅ Signal handlers configured for {current_platform}")
+        
+    except Exception as e:
+        logger.warning(f"⚠️ Could not set up signal handlers: {e}")
+        # Continue without signal handlers if setup fails
+
 def main():
     """Start the bot."""
     try:
@@ -92,11 +142,7 @@ def main():
         application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, telegram_handlers.handle_message))
 
         # Set up signal handlers
-        for sig in (signal.SIGTERM, signal.SIGINT):
-            asyncio.get_event_loop().add_signal_handler(
-                sig,
-                lambda s=sig: asyncio.create_task(shutdown(application))
-            )
+        setup_signal_handlers(application)
 
         # Start the Bot
         logger.info("🚀 Bot is starting up...")

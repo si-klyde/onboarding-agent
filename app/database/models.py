@@ -7,8 +7,13 @@ from sqlalchemy.exc import SQLAlchemyError
 import enum
 import json
 import logging
+import os
+from dotenv import load_dotenv
 
 from .config import DATABASE_URL
+
+# Load environment variables
+load_dotenv()
 
 # Configure logging
 logger = logging.getLogger(__name__)
@@ -21,8 +26,10 @@ def create_database():
     try:
         # Extract database name from DATABASE_URL
         db_name = DATABASE_URL.split('/')[-1]
+        # Create connection URL for postgres database using environment variables
+        postgres_url = f"postgresql://{os.getenv('POSTGRES_USER')}:{os.getenv('POSTGRES_PASSWORD')}@{os.getenv('POSTGRES_HOST')}:{os.getenv('POSTGRES_PORT')}/postgres"
         # Create connection to default postgres database with autocommit
-        engine = create_engine(DATABASE_URL.rsplit('/', 1)[0] + '/postgres', isolation_level='AUTOCOMMIT')
+        engine = create_engine(postgres_url, isolation_level='AUTOCOMMIT')
         
         with engine.connect() as conn:
             # Check if database exists
