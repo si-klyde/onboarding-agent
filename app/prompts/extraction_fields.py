@@ -1,113 +1,27 @@
 """Field-specific extraction rules for onboarding information."""
 
 from typing import Dict, Any, List
+import json
+from pathlib import Path
 from ..prompts.onboarding import get_field
 
-EXTRACTION_RULES = {
-    "name": {
-        "description": "Extract ONLY the actual name (first and optionally last) when the user is introducing themselves.",
-        "rules": [
-            "Remove any extra words or titles",
-            "If someone provides a nickname or preferred name, use that",
-            "If unsure about the name, do not include the name field",
-            "DO NOT extract names from:",
-            "  * Bot acknowledgments (e.g., 'nice to meet you too Jina')",
-            "  * References to other people",
-            "  * General mentions of names in conversation",
-            "Only extract name when it's clear the user is introducing themselves"
-        ],
-        "examples": [
-            "Input: Hey there! I'm Sarah and I've been working in tech for a while now\nOutput: Sarah",
-            "Input: My name is John Smith, but you can call me Johnny\nOutput: Johnny",
-            "Input: Nice to meet you too Jina\nOutput: None  # Don't extract from bot acknowledgments"
-        ]
-    },
-    "story": {
-        "description": "Extract information about the user's background, journey, or experiences.",
-        "rules": [
-            "Look for any mentions of past experiences, education, career history, or life events",
-            "Include motivations and what led them to their current path",
-            "Focus on the narrative of their journey, regardless of how it's expressed",
-            "For array fields, each distinct experience or milestone should be a separate entry"
-        ],
-        "examples": [
-            "Input: I've been working in tech for 10 years, started as a developer and now I'm a team lead\nOutput: ['10 years in tech', 'Career progression from developer to team lead']",
-            "Input: I studied computer science and then worked at Google for 5 years\nOutput: ['Studied computer science', 'Worked at Google for 5 years']"
-        ]
-    },
-    "current_situation": {
-        "description": "Extract information about their current role, status, or position.",
-        "rules": [
-            "Look for any descriptions of what they're currently doing",
-            "Include current projects, studies, work, or life situation",
-            "Focus on present circumstances, regardless of how they're described"
-        ],
-        "examples": [
-            "Input: Right now I'm working on a startup project\nOutput: Working on a startup project",
-            "Input: I'm currently a student studying AI\nOutput: Student studying AI"
-        ]
-    },
-    "primary_goal": {
-        "description": "Extract their main objective or what they want to achieve.",
-        "rules": [
-            "Look for any expressions of future aspirations or desired outcomes",
-            "Include both immediate and long-term goals",
-            "Focus on what they want to accomplish, regardless of how they express it"
-        ],
-        "examples": [
-            "Input: I want to build a successful tech company\nOutput: Build a successful tech company",
-            "Input: My goal is to learn more about blockchain development\nOutput: Learn blockchain development"
-        ]
-    },
-    "available_resources": {
-        "description": "Extract information about skills, tools, or resources they have.",
-        "rules": [
-            "Look for any mentions of capabilities, knowledge, or assets",
-            "Include both tangible and intangible resources",
-            "Focus on what they can bring to their goals",
-            "For array fields, each distinct resource should be a separate entry"
-        ],
-        "examples": [
-            "Input: I have experience in Python and JavaScript, and I own a powerful computer\nOutput: ['Python programming experience', 'JavaScript programming experience', 'Powerful computer']"
-        ]
-    },
-    "key_challenges": {
-        "description": "Extract information about obstacles or difficulties they're facing.",
-        "rules": [
-            "Look for any expressions of problems or concerns",
-            "Include both current and anticipated challenges",
-            "Focus on what's holding them back or causing difficulty",
-            "For array fields, each distinct challenge should be a separate entry"
-        ],
-        "examples": [
-            "Input: I'm struggling with marketing and finding customers\nOutput: ['Marketing difficulties', 'Customer acquisition challenges']"
-        ]
-    },
-    "how_growgami_help": {
-        "description": "Extract information about how they think Growgami can assist them.",
-        "rules": [
-            "Look for any expressions of needs, requests, or expectations",
-            "Include both direct and indirect mentions of assistance needed",
-            "Focus on what kind of support they're looking for",
-            "For array fields, each distinct need should be a separate entry"
-        ],
-        "examples": [
-            "Input: I need help with marketing and technical guidance\nOutput: ['Marketing assistance', 'Technical guidance']"
-        ]
-    },
-    "telegram_handle": {
-        "description": "Extract their Telegram username if mentioned.",
-        "rules": [
-            "Look for any mentions of Telegram or @username format",
-            "Only include if explicitly provided",
-            "Remove @ symbol if present"
-        ],
-        "examples": [
-            "Input: My Telegram is @johndoe\nOutput: johndoe",
-            "Input: You can reach me at @johndoe on Telegram\nOutput: johndoe"
-        ]
-    }
-}
+def load_config() -> Dict[str, Any]:
+    """Load configuration from config.json."""
+    try:
+        # Get the project root directory (where .env is located)
+        root_dir = Path(__file__).parent.parent.parent
+        config_path = root_dir / 'config.json'
+        
+        with open(config_path, 'r') as f:
+            config = json.load(f)
+            
+        return config
+    except Exception as e:
+        raise RuntimeError(f"Failed to load configuration: {e}")
+
+# Load configuration
+CONFIG = load_config()
+EXTRACTION_RULES = CONFIG.get('extraction_rules', {})
 
 def build_field_prompt(field_name: str, existing_value: Any = None) -> str:
     """Build a prompt for extracting a specific field."""

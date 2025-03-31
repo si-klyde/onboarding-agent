@@ -69,9 +69,8 @@
     ],
     "extraction_rules": {
         "name": {
-            "description": "Extract the user's name when they are introducing themselves",
+            "description": "Extract ONLY the actual name (first and optionally last) when the user is introducing themselves.",
             "rules": [
-                "Extract ONLY the actual name (first name and optionally last name) when the user is introducing themselves",
                 "Remove any extra words or titles",
                 "If someone provides a nickname or preferred name, use that",
                 "If unsure about the name, do not include the name field",
@@ -82,118 +81,94 @@
                 "Only extract name when it's clear the user is introducing themselves"
             ],
             "examples": [
-                {
-                    "input": "Hey there! I'm Sarah and I've been working in tech for a while now",
-                    "output": "Sarah"
-                },
-                {
-                    "input": "My name is John Smith, but you can call me Johnny",
-                    "output": "Johnny"
-                }
+                "Input: Hey there! I'm Sarah and I've been working in tech for a while now\nOutput: Sarah",
+                "Input: My name is John Smith, but you can call me Johnny\nOutput: Johnny",
+                "Input: Nice to meet you too Jina\nOutput: None  # Don't extract from bot acknowledgments"
             ]
         },
         "story": {
-            "description": "Extract information about the user's background and journey",
+            "description": "Extract information about the user's background, journey, or experiences.",
             "rules": [
-                "Extract information about the user's background, journey, or experiences",
                 "Look for any mentions of past experiences, education, career history, or life events",
                 "Include motivations and what led them to their current path",
-                "Focus on the narrative of their journey, regardless of how it's expressed"
+                "Focus on the narrative of their journey, regardless of how it's expressed",
+                "For array fields, each distinct experience or milestone should be a separate entry"
             ],
             "examples": [
-                {
-                    "input": "I've been working in tech for a while now, started as a developer and moved into management",
-                    "output": "Career progression from developer to management in tech"
-                }
+                "Input: I've been working in tech for 10 years, started as a developer and now I'm a team lead\nOutput: ['10 years in tech', 'Career progression from developer to team lead']",
+                "Input: I studied computer science and then worked at Google for 5 years\nOutput: ['Studied computer science', 'Worked at Google for 5 years']"
             ]
         },
         "current_situation": {
-            "description": "Extract information about their current role and status",
+            "description": "Extract information about their current role, status, or position.",
             "rules": [
-                "Extract information about their current role, status, or position",
                 "Look for any descriptions of what they're currently doing",
                 "Include current projects, studies, work, or life situation",
                 "Focus on present circumstances, regardless of how they're described"
             ],
             "examples": [
-                {
-                    "input": "Right now I'm focusing on building my own startup",
-                    "output": "Building a startup"
-                }
+                "Input: Right now I'm working on a startup project\nOutput: Working on a startup project",
+                "Input: I'm currently a student studying AI\nOutput: Student studying AI"
             ]
         },
         "primary_goal": {
-            "description": "Extract their main objective or desired outcome",
+            "description": "Extract their main objective or what they want to achieve.",
             "rules": [
-                "Extract their main objective or what they want to achieve",
                 "Look for any expressions of future aspirations or desired outcomes",
                 "Include both immediate and long-term goals",
                 "Focus on what they want to accomplish, regardless of how they express it"
             ],
             "examples": [
-                {
-                    "input": "I want to help others learn coding and break into tech",
-                    "output": "Help others learn coding and break into tech"
-                }
+                "Input: I want to build a successful tech company\nOutput: Build a successful tech company",
+                "Input: My goal is to learn more about blockchain development\nOutput: Learn blockchain development"
             ]
         },
         "available_resources": {
-            "description": "Extract information about their skills and resources",
+            "description": "Extract information about skills, tools, or resources they have.",
             "rules": [
-                "Extract information about skills, tools, or resources they have",
                 "Look for any mentions of capabilities, knowledge, or assets",
                 "Include both tangible and intangible resources",
-                "Focus on what they can bring to their goals"
+                "Focus on what they can bring to their goals",
+                "For array fields, each distinct resource should be a separate entry"
             ],
             "examples": [
-                {
-                    "input": "I have experience in Python and JavaScript, and a good network in the tech community",
-                    "output": ["Python and JavaScript skills", "Tech community network"]
-                }
+                "Input: I have experience in Python and JavaScript, and I own a powerful computer\nOutput: ['Python programming experience', 'JavaScript programming experience', 'Powerful computer']"
             ]
         },
         "key_challenges": {
-            "description": "Extract information about obstacles and difficulties",
+            "description": "Extract information about obstacles or difficulties they're facing.",
             "rules": [
-                "Extract information about obstacles or difficulties they're facing",
                 "Look for any expressions of problems or concerns",
                 "Include both current and anticipated challenges",
-                "Focus on what's holding them back or causing difficulty"
+                "Focus on what's holding them back or causing difficulty",
+                "For array fields, each distinct challenge should be a separate entry"
             ],
             "examples": [
-                {
-                    "input": "Finding it tough to get the word out about my startup",
-                    "output": "Marketing/getting word out about startup"
-                }
+                "Input: I'm struggling with marketing and finding customers\nOutput: ['Marketing difficulties', 'Customer acquisition challenges']"
             ]
         },
         "how_growgami_help": {
-            "description": "Extract information about how they think Growgami can assist them",
+            "description": "Extract information about how they think Growgami can assist them.",
             "rules": [
-                "Extract information about how they think Growgami can assist them",
                 "Look for any expressions of needs, requests, or expectations",
                 "Include both direct and indirect mentions of assistance needed",
-                "Focus on what kind of support they're looking for"
+                "Focus on what kind of support they're looking for",
+                "For array fields, each distinct need should be a separate entry"
             ],
             "examples": [
-                {
-                    "input": "I need guidance on where to start with my project",
-                    "output": "Need guidance on project planning"
-                }
+                "Input: I need help with marketing and technical guidance\nOutput: ['Marketing assistance', 'Technical guidance']"
             ]
         },
         "telegram_handle": {
-            "description": "Extract their Telegram username",
+            "description": "Extract their Telegram username if mentioned.",
             "rules": [
-                "Extract their Telegram username if mentioned",
                 "Look for any mentions of Telegram or @username format",
-                "Only include if explicitly provided"
+                "Only include if explicitly provided",
+                "Remove @ symbol if present"
             ],
             "examples": [
-                {
-                    "input": "You can reach me on Telegram at @johndoe",
-                    "output": "@johndoe"
-                }
+                "Input: My Telegram is @johndoe\nOutput: johndoe",
+                "Input: You can reach me at @johndoe on Telegram\nOutput: johndoe"
             ]
         }
     }
