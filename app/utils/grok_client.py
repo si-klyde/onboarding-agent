@@ -7,6 +7,7 @@ from dotenv import load_dotenv
 import aiohttp
 import json
 from datetime import datetime
+from ..prompts.grok import GROK_PROMPTS
 
 # Load environment variables
 load_dotenv()
@@ -46,7 +47,7 @@ class GrokClient:
             stream: Whether to stream the response
             
         Returns:
-            Dict[str, Any]: Structured response optimized for ChromaDB storage
+            Dict[str, Any]: Structured response with answer, topics, and keywords
         """
         try:
             headers = {
@@ -54,11 +55,11 @@ class GrokClient:
                 "Content-Type": "application/json"
             }
             
-            # Prepare messages array
+            # Prepare messages array with prompt from prompts module
             messages = [
                 {
                     "role": "system",
-                    "content": "You are a helpful AI assistant powered by Grok."
+                    "content": GROK_PROMPTS["structured_response"]
                 }
             ]
             
@@ -66,7 +67,7 @@ class GrokClient:
             if context:
                 messages.append({
                     "role": "system",
-                    "content": f"Context: {json.dumps(context)}"
+                    "content": f"Additional context: {json.dumps(context)}"
                 })
                 
             # Add the actual query
@@ -100,40 +101,104 @@ class GrokClient:
                         raise Exception(f"Grok API error: {response.status}")
                     
                     if stream:
-                        # Handle streaming response
-                        full_response = ""
-                        async for line in response.content:
-                            if line:
-                                try:
-                                    line = line.decode('utf-8').strip()
-                                    if line.startswith('data: '):
-                                        data = json.loads(line[6:])
-                                        if data.get('choices') and data['choices'][0].get('delta', {}).get('content'):
-                                            content = data['choices'][0]['delta']['content']
-                                            full_response += content
-                                            print(content, end='', flush=True)
-                                except json.JSONDecodeError:
-                                    continue
-                        print()  # New line after streaming
-                        response_text = full_response
-                    else:
-                        # Handle regular response
-                        result = await response.json()
-                        response_text = result["choices"][0]["message"]["content"]
+                        # Streaming not supported for structured responses
+                        logger.warning("Streaming mode not supported for structured responses")
+                        stream = False
+                        
+                    # Get the response
+                    result = await response.json()
+                    response_text = result["choices"][0]["message"]["content"]
                     
-                    # Structure the response for ChromaDB
-                    return {
-                        "id": f"grok_{datetime.now().strftime('%Y%m%d_%H%M%S')}_{hash(query)}",
-                        "text": response_text,
-                        "metadata": {
-                            "source": "grok_api",
-                            "model": self.model,
-                            "query": query,
-                            "timestamp": datetime.now().isoformat(),
-                            "context": context if context else None
+                    try:
+                        # Parse the structured response
+                        structured_response = json.loads(response_text)
+                        
+                        # Validate response structure
+                        if not all(k in structured_response for k in ["answer", "topics", "keywords"]):
+                            raise ValueError("Response missing required fields")
+                        
+                        # Structure the response for vector storage
+                        return {
+                            "id": f"grok_{datetime.now().strftime('%Y%m%d_%H%M%S')}_{hash(query)}",
+                            "text": structured_response["answer"],
+                            "metadata": {
+                                "source": "grok_api",
+                                "model": self.model,
+                                "topics": structured_response["topics"],
+                                "type": "knowledge",
+                                "keywords": structured_response["keywords"]
+                            }
                         }
-                    }
+                    except (json.JSONDecodeError, ValueError) as e:
+                        # Fallback if response is not proper JSON or missing fields
+                        logger.warning(f"Failed to parse structured response: {str(e)}")
+                        return {
+                            "id": f"grok_{datetime.now().strftime('%Y%m%d_%H%M%S')}_{hash(query)}",
+                            "text": response_text,
+                            "metadata": {
+                                "source": "grok_api",
+                                "model": self.model,
+                                "topics": ["general"],
+                                "type": "knowledge",
+                                "keywords": []
+                            }
+                        }
                     
         except Exception as e:
             logger.error(f"Error querying Grok API: {str(e)}")
-            raise 
+            raise
+
+    def _extract_topics(self, text: str, query: str) -> List[str]:
+        """Extract topics from text and query.
+        
+        Args:
+            text: Response text to extract topics from
+            query: Original query that may contain topic hints
+            
+        Returns:
+            List of topics
+        """
+        # Common blockchain/crypto topics
+        topic_keywords = {
+            'polkadot': ['polkadot', 'dot', 'kusama', 'parachain', 'substrate'],
+            'blockchain': ['blockchain', 'crypto', 'cryptocurrency', 'web3', 'defi'],
+            'development': ['development', 'coding', 'programming', 'developer', 'technical'],
+            'governance': ['governance', 'voting', 'proposal', 'dao'],
+            'tokenomics': ['token', 'economics', 'staking', 'rewards', 'inflation'],
+            'security': ['security', 'encryption', 'privacy', 'protection'],
+            'infrastructure': ['infrastructure', 'network', 'protocol', 'architecture']
+        }
+        
+        # Combine text and query for topic extraction
+        combined_text = f"{text.lower()} {query.lower()}"
+        
+        # Find matching topics
+        found_topics = set()
+        for topic, keywords in topic_keywords.items():
+            if any(keyword in combined_text for keyword in keywords):
+                found_topics.add(topic)
+        
+        # Always include at least one topic
+        if not found_topics:
+            found_topics.add('general')
+            
+        return sorted(list(found_topics))
+
+    def _extract_keywords(self, text: str) -> List[str]:
+        """Extract keywords from text for hybrid search.
+        
+        Args:
+            text: Text to extract keywords from
+            
+        Returns:
+            List of keywords
+        """
+        # Convert to lowercase and split into words
+        words = text.lower().split()
+        
+        # Remove common words and short words
+        stop_words = {'the', 'be', 'to', 'of', 'and', 'a', 'in', 'that', 'have', 'i', 'it', 'for', 'not', 'on', 'with', 'he', 'as', 'you', 'do', 'at'}
+        keywords = [word for word in words if word not in stop_words and len(word) > 2]
+        
+        # Remove duplicates and sort
+        return sorted(list(set(keywords))) 

@@ -12,7 +12,7 @@ asyncpg==0.29.0  # Async PostgreSQL driver
 
 # Vector Database
 numpy==1.26.2
-chromadb==0.4.22
+pinecone>=6.0.0  # Updated to use latest v6.x API
 
 # Knowledge Base
 PyYAML==6.0.1  # For YAML file support 

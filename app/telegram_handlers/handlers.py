@@ -195,54 +195,156 @@ class TelegramHandlers:
             if is_asking_about_context:
                 logger.info(f"📚 Referenced fields: {', '.join(referenced_fields)}")
             
-            # Get additional context from Grok only if needed
+            # Get additional context from knowledge base and Grok if needed
             if should_query_grok:
-                logger.info("🤖 Querying Grok for additional context...")
+                logger.info("🔍 Checking knowledge base first...")
                 try:
-                    # Convert context to serializable format
-                    serializable_context = {
-                        "conversation_id": context_dict["conversation_id"],
-                        "state": context_dict["state"].value if hasattr(context_dict["state"], "value") else str(context_dict["state"]),
-                        "created_at": context_dict["created_at"].isoformat() if hasattr(context_dict["created_at"], "isoformat") else str(context_dict["created_at"]),
-                        "updated_at": context_dict["updated_at"].isoformat() if hasattr(context_dict["updated_at"], "isoformat") else str(context_dict["updated_at"]),
-                        "user": context_dict["user"],
-                        "onboarding_progress": context_dict["onboarding_progress"],
-                        "recent_messages": [
-                            {
-                                "message_id": msg["message_id"],
-                                "sender": msg["sender"],
-                                "content": msg["content"],
-                                "timestamp": msg["timestamp"].isoformat() if hasattr(msg["timestamp"], "isoformat") else str(msg["timestamp"]),
-                                "order_index": msg["order_index"]
-                            }
-                            for msg in context_dict["recent_messages"]
-                        ]
-                    }
-                    
-                    # Query Grok directly
-                    grok_response = await self.db.knowledge_base.grok_client.query(
+                    # Check knowledge base first
+                    search_results, needs_grok = await self.vector_store.query_knowledge_base(
                         query=combined_message,
-                        context=serializable_context,
-                        temperature=0.7,
-                        max_tokens=1000
+                        n_results=3,
+                        min_score=0.7  # Minimum relevance threshold
                     )
                     
-                    if grok_response and grok_response.get("text"):
-                        logger.info("✨ Received Grok response")
-                        await self.context_builder.add_grok_response(unified_context, {
-                            "id": f"grok_{datetime.now().strftime('%Y%m%d_%H%M%S')}_{hash(combined_message)}",
-                            "text": grok_response["text"],
-                            "metadata": {
-                                "source": "grok_api",
-                                "query": combined_message,
-                                "timestamp": datetime.now().isoformat(),
-                                "context": serializable_context
+                    if search_results:
+                        # If we found relevant results in knowledge base, use them
+                        if not needs_grok:
+                            logger.info("✨ Found relevant information in knowledge base")
+                            # Add knowledge base results to context
+                            await self.context_builder.add_rag_context(
+                                combined_message,
+                                [{
+                                    "content": result.content,
+                                    "metadata": result.metadata,
+                                    "score": result.scores["hybrid"],
+                                    "source": result.source
+                                } for result in search_results]
+                            )
+                        else:
+                            logger.info("🤖 No sufficiently relevant results found, querying Grok...")
+                            try:
+                                # Convert context to serializable format
+                                serializable_context = {
+                                    "conversation_id": context_dict["conversation_id"],
+                                    "state": context_dict["state"].value if hasattr(context_dict["state"], "value") else str(context_dict["state"]),
+                                    "created_at": context_dict["created_at"].isoformat() if hasattr(context_dict["created_at"], "isoformat") else str(context_dict["created_at"]),
+                                    "updated_at": context_dict["updated_at"].isoformat() if hasattr(context_dict["updated_at"], "isoformat") else str(context_dict["updated_at"]),
+                                    "user": context_dict["user"],
+                                    "onboarding_progress": context_dict["onboarding_progress"],
+                                    "recent_messages": [
+                                        {
+                                            "message_id": msg["message_id"],
+                                            "sender": msg["sender"],
+                                            "content": msg["content"],
+                                            "timestamp": msg["timestamp"].isoformat() if hasattr(msg["timestamp"], "isoformat") else str(msg["timestamp"]),
+                                            "order_index": msg["order_index"]
+                                        }
+                                        for msg in context_dict["recent_messages"]
+                                    ]
+                                }
+                                
+                                # Query Grok
+                                grok_response = await self.db.knowledge_base.grok_client.query(
+                                    query=combined_message,
+                                    context=serializable_context,
+                                    temperature=0.7,
+                                    max_tokens=1000
+                                )
+                                
+                                if grok_response and grok_response.get("text"):
+                                    logger.info("✨ Received Grok response, storing in knowledge base")
+                                    
+                                    # Store Grok response in knowledge base for future use
+                                    doc_id = await self.vector_store.upsert_grok_response(
+                                        query=combined_message,
+                                        response=grok_response,
+                                        metadata={"context": serializable_context}
+                                    )
+                                    
+                                    if doc_id:
+                                        logger.info(f"✅ Successfully stored Grok response with ID: {doc_id}")
+                                        # Add Grok response to current context
+                                        await self.context_builder.add_grok_response(unified_context, {
+                                            "id": doc_id,
+                                            "text": grok_response["text"],
+                                            "metadata": {
+                                                "source": "grok_api",
+                                                "query": combined_message,
+                                                "timestamp": datetime.now().isoformat(),
+                                                "context": serializable_context
+                                            }
+                                        })
+                                    else:
+                                        logger.error("❌ Failed to store Grok response in knowledge base")
+                                else:
+                                    logger.error("❌ Received empty or invalid response from Grok")
+                            except Exception as e:
+                                logger.error(f"❌ Error querying or storing Grok response: {str(e)}")
+                    else:
+                        logger.info("⚠️ No results found in knowledge base, proceeding with Grok query...")
+                        # Call Grok directly since no results were found
+                        try:
+                            # Convert context to serializable format
+                            serializable_context = {
+                                "conversation_id": context_dict["conversation_id"],
+                                "state": context_dict["state"].value if hasattr(context_dict["state"], "value") else str(context_dict["state"]),
+                                "created_at": context_dict["created_at"].isoformat() if hasattr(context_dict["created_at"], "isoformat") else str(context_dict["created_at"]),
+                                "updated_at": context_dict["updated_at"].isoformat() if hasattr(context_dict["updated_at"], "isoformat") else str(context_dict["updated_at"]),
+                                "user": context_dict["user"],
+                                "onboarding_progress": context_dict["onboarding_progress"],
+                                "recent_messages": [
+                                    {
+                                        "message_id": msg["message_id"],
+                                        "sender": msg["sender"],
+                                        "content": msg["content"],
+                                        "timestamp": msg["timestamp"].isoformat() if hasattr(msg["timestamp"], "isoformat") else str(msg["timestamp"]),
+                                        "order_index": msg["order_index"]
+                                    }
+                                    for msg in context_dict["recent_messages"]
+                                ]
                             }
-                        })
+                            
+                            # Query Grok
+                            grok_response = await self.db.knowledge_base.grok_client.query(
+                                query=combined_message,
+                                context=serializable_context,
+                                temperature=0.7,
+                                max_tokens=1000
+                            )
+                            
+                            if grok_response and grok_response.get("text"):
+                                logger.info("✨ Received Grok response, storing in knowledge base")
+                                
+                                # Store Grok response in knowledge base for future use
+                                doc_id = await self.vector_store.upsert_grok_response(
+                                    query=combined_message,
+                                    response=grok_response,
+                                    metadata={"context": serializable_context}
+                                )
+                                
+                                if doc_id:
+                                    logger.info(f"✅ Successfully stored Grok response with ID: {doc_id}")
+                                    # Add Grok response to current context
+                                    await self.context_builder.add_grok_response(unified_context, {
+                                        "id": doc_id,
+                                        "text": grok_response["text"],
+                                        "metadata": {
+                                            "source": "grok_api",
+                                            "query": combined_message,
+                                            "timestamp": datetime.now().isoformat(),
+                                            "context": serializable_context
+                                        }
+                                    })
+                                else:
+                                    logger.error("❌ Failed to store Grok response in knowledge base")
+                            else:
+                                logger.error("❌ Received empty or invalid response from Grok")
+                        except Exception as e:
+                            logger.error(f"❌ Error querying or storing Grok response: {str(e)}")
                 except Exception as e:
-                    logger.error(f"❌ Error getting Grok response: {str(e)}")
+                    logger.error(f"❌ Error in knowledge retrieval process: {str(e)}")
             else:
-                logger.info("⏭️ Skipping Grok query - not needed for this message")
+                logger.info("⏭️ Skipping knowledge retrieval - not needed for this message")
             
             # Generate conversational response
             logger.info("💭 Generating response...")

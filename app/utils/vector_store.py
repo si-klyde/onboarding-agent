@@ -1,16 +1,15 @@
-"""Vector store for knowledge base integration using ChromaDB with OpenAI embeddings."""
+"""Vector store for knowledge base integration using Pinecone with OpenAI embeddings."""
 
-import chromadb
-from chromadb.config import Settings
+import os
 from typing import List, Dict, Any, Optional
 import logging
 from datetime import datetime
-import os
+import json
 from dotenv import load_dotenv
 from openai import OpenAI
-import re
 from dataclasses import dataclass
-from typing import List, Optional
+from pinecone import Pinecone
+import hashlib
 
 # Load environment variables
 load_dotenv()
@@ -27,44 +26,38 @@ class DocumentChunk:
     embedding: Optional[List[float]] = None
     keywords: List[str] = None
 
+@dataclass
+class SearchResult:
+    """Represents a search result with its relevance scores."""
+    content: str
+    metadata: Dict[str, Any]
+    scores: Dict[str, float]
+    matched_keywords: List[str]
+    source: str
+    is_relevant: bool = False
+
 class VectorStore:
     """Handles vector database operations for knowledge base using OpenAI embeddings."""
     
     def __init__(self):
-        """Initialize the vector store with ChromaDB and OpenAI embeddings."""
+        """Initialize the vector store with Pinecone and OpenAI embeddings."""
         # Initialize OpenAI client
         self.openai_client = OpenAI(api_key=os.getenv('OPENAI_API_KEY'))
         
-        # Initialize ChromaDB with optimized settings
-        self.client = chromadb.PersistentClient(
-            path=os.getenv("CHROMA_DB_PATH", "./data/chroma_db"),
-            settings=Settings(
-                anonymized_telemetry=False,
-                allow_reset=True,
-                is_persistent=True
-            )
-        )
+        # Initialize Pinecone with v6.x syntax
+        self.pc = Pinecone(api_key=os.getenv('PINECONE_API_KEY'))
         
-        # Create collections for different search types
-        self.vector_collection = self.client.get_or_create_collection(
-            name="vector_knowledge_base",
-            metadata={
-                "hnsw:space": "cosine",
-                "hnsw:construction_ef": 100,
-                "hnsw:search_ef": 50,
-                "hnsw:M": 16
-            }
-        )
+        # Get index
+        self.index_name = os.getenv('PINECONE_INDEX_NAME', 'onboarding-knowledge')
+        self.dimension = 1536  # OpenAI text-embedding-3-small dimension
         
-        self.keyword_collection = self.client.get_or_create_collection(
-            name="keyword_knowledge_base",
-            metadata={
-                "hnsw:space": "cosine",
-                "hnsw:construction_ef": 100,
-                "hnsw:search_ef": 50,
-                "hnsw:M": 16
-            }
-        )
+        # Get or create index
+        available_indexes = self.pc.list_indexes()
+        if self.index_name not in [index.name for index in available_indexes]:
+            logger.error(f"Index '{self.index_name}' not found. Please create it first.")
+            raise ValueError(f"Index '{self.index_name}' not found")
+            
+        self.index = self.pc.Index(self.index_name)
         
     def _extract_keywords(self, text: str) -> List[str]:
         """Extract keywords from text using basic NLP techniques.
@@ -138,40 +131,44 @@ class VectorStore:
             chunks = self._chunk_text(content, chunk_size, overlap)
             
             # Process each chunk
+            records = []
             for i, chunk in enumerate(chunks):
                 chunk_id = f"{document_id}_chunk_{i}"
                 
+                # Get embedding for the chunk
+                embeddings = await self._get_embeddings([chunk])
+                if not embeddings:
+                    logger.error(f"Failed to generate embedding for chunk {i}")
+                    continue
+                embedding = embeddings[0]  # Get the first (and only) embedding
+                
                 # Extract keywords
-                keywords = self._get_embeddings([chunk])[0]
+                keywords = self._extract_keywords(chunk)
                 
-                # Create chunk object
-                chunk_obj = DocumentChunk(
-                    content=chunk,
-                    chunk_id=chunk_id,
-                    document_id=document_id,
-                    metadata={
-                        **metadata,
-                        "chunk_index": i,
-                        "total_chunks": len(chunks)
-                    },
-                    keywords=keywords
-                )
+                # Prepare metadata
+                chunk_metadata = {
+                    **metadata,
+                    "document_id": document_id,
+                    "chunk_id": chunk_id,
+                    "chunk_index": i,
+                    "total_chunks": len(chunks),
+                    "content": chunk,
+                    "keywords": keywords
+                }
                 
-                # Add to vector collection
-                self.vector_collection.upsert(
-                    documents=[chunk_obj.content],
-                    metadatas=[chunk_obj.metadata],
-                    ids=[chunk_obj.chunk_id],
-                    embeddings=[chunk_obj.embedding]
-                )
-                
-                # Add to keyword collection
-                self.keyword_collection.upsert(
-                    documents=[chunk_obj.content],
-                    metadatas=[chunk_obj.metadata],
-                    ids=[chunk_obj.chunk_id],
-                    embeddings=[chunk_obj.keywords]
-                )
+                # Prepare record in Pinecone v6.x format
+                record = {
+                    "id": chunk_id,  # Changed from _id to id
+                    "values": embedding,
+                    "metadata": chunk_metadata
+                }
+                records.append(record)
+            
+            # Upsert records in batches
+            batch_size = 100
+            for i in range(0, len(records), batch_size):
+                batch = records[i:i + batch_size]
+                self.index.upsert(vectors=batch)
             
             logger.info(f"Upserted document {document_id} with {len(chunks)} chunks")
             return document_id
@@ -184,199 +181,128 @@ class VectorStore:
                           query: str, 
                           n_results: int = 3,
                           metadata_filter: Optional[Dict[str, Any]] = None,
-                          vector_weight: float = 0.7) -> List[Dict[str, Any]]:
-        """Perform hybrid search using both vector and keyword similarity.
+                          min_score: float = 0.7) -> List[Dict[str, Any]]:
+        """Perform hybrid search using both vector similarity and keyword matching.
         
         Args:
-            query: Search query
+            query: Search query text
             n_results: Number of results to return
             metadata_filter: Optional metadata filter
-            vector_weight: Weight for vector similarity (0-1)
+            min_score: Minimum relevance score threshold
             
         Returns:
-            List of documents with combined scores
+            List of search results with content, metadata, and scores
         """
         try:
-            # Get vector search results
-            vector_results = self.vector_collection.query(
-                query_texts=[query],
-                n_results=n_results,
-                where=metadata_filter
-            )
+            # Extract keywords from query for later use
+            query_keywords = set(self._extract_keywords(query))
             
-            # Get keyword search results
-            keyword_results = self.keyword_collection.query(
-                query_texts=[query],
-                n_results=n_results,
-                where=metadata_filter
-            )
+            # Get embedding for the query
+            embeddings = await self._get_embeddings([query])
+            if not embeddings:
+                logger.error("Failed to generate embeddings for query")
+                return []
+            query_embedding = embeddings[0]
             
-            # Combine results
-            combined_results = []
-            for i in range(len(vector_results['documents'][0])):
-                vector_score = 1 - vector_results['distances'][0][i]
-                keyword_score = 1 - keyword_results['distances'][0][i]
+            # Perform vector search
+            search_params = {
+                "vector": query_embedding,
+                "top_k": n_results * 3,  # Get more results for reranking
+                "include_metadata": True
+            }
+            
+            # Only add filter if it's not None
+            if metadata_filter is not None:
+                # Convert any "topics" filter to "topic"
+                if "topics" in metadata_filter:
+                    metadata_filter["topic"] = metadata_filter.pop("topics")
+                search_params["filter"] = metadata_filter
                 
-                combined_score = (vector_score * vector_weight) + (keyword_score * (1 - vector_weight))
+            # Log search parameters for debugging
+            logger.debug(f"Search parameters: {search_params}")
                 
-                combined_results.append({
-                    "content": vector_results['documents'][0][i],
-                    "metadata": vector_results['metadatas'][0][i],
-                    "score": combined_score,
-                    "vector_score": vector_score,
-                    "keyword_score": keyword_score
-                })
+            results = self.index.query(**search_params)
             
-            # Sort by combined score
-            combined_results.sort(key=lambda x: x["score"], reverse=True)
-            return combined_results[:n_results]
+            if not results.matches:
+                logger.info("No matches found in vector search")
+                return []
+            
+            # Process and rerank results using both vector similarity and keyword matching
+            hybrid_results = []
+            seen_documents = set()  # Track unique documents
+            
+            for match in results.matches:
+                # Skip if score is below threshold
+                if match.score < min_score:
+                    continue
+                    
+                # Get document content and metadata
+                content = match.metadata.get("content", "")
+                doc_id = match.metadata.get("document_id")
+                
+                # Skip if we already have a chunk from this document
+                if doc_id in seen_documents:
+                    continue
+                seen_documents.add(doc_id)
+                
+                # Calculate keyword match score
+                doc_keywords = set(match.metadata.get("keywords", []))
+                keyword_matches = query_keywords.intersection(doc_keywords)
+                keyword_score = len(keyword_matches) / max(len(query_keywords), 1)
+                
+                # Calculate hybrid score (combine vector and keyword scores)
+                # Weight: 70% vector similarity, 30% keyword matching
+                hybrid_score = (0.7 * match.score) + (0.3 * keyword_score)
+                
+                # Create result object with detailed match information
+                result = {
+                    "content": content,
+                    "metadata": {
+                        k: v for k, v in match.metadata.items()
+                        if k not in ["content", "keywords"]  # Exclude content and keywords from metadata
+                    },
+                    "scores": {
+                        "vector": round(match.score, 3),
+                        "keyword": round(keyword_score, 3),
+                        "hybrid": round(hybrid_score, 3)
+                    },
+                    "matched_keywords": list(keyword_matches),
+                    "source": "knowledge_base"
+                }
+                hybrid_results.append(result)
+            
+            # Sort by hybrid score and return top n_results
+            hybrid_results.sort(key=lambda x: x["scores"]["hybrid"], reverse=True)
+            return hybrid_results[:n_results]
             
         except Exception as e:
             logger.error(f"Error in hybrid search: {str(e)}")
             return []
         
-    async def _get_embeddings(self, texts: List[str]) -> List[List[float]]:
+    async def _get_embeddings(self, texts: List[str]) -> Optional[List[List[float]]]:
         """Get embeddings for a list of texts using OpenAI's API.
         
         Args:
             texts: List of texts to embed
             
         Returns:
-            List of embeddings
+            Optional[List[List[float]]]: List of embeddings or None if error
         """
         try:
+            # Create embeddings synchronously since OpenAI client handles async internally
             response = self.openai_client.embeddings.create(
-                model="text-embedding-3-small",  # Using the latest embedding model
+                model="text-embedding-3-small",
                 input=texts,
                 encoding_format="float"
             )
+            # Extract embeddings from response
             return [embedding.embedding for embedding in response.data]
         except Exception as e:
             logger.error(f"Error getting embeddings: {str(e)}")
-            raise
-        
-    async def add_document(self, 
-                          content: str, 
-                          metadata: Dict[str, Any],
-                          document_id: Optional[str] = None) -> str:
-        """Add a document to the knowledge base.
-        
-        Args:
-            content: The text content of the document
-            metadata: Additional metadata about the document
-            document_id: Optional custom ID for the document
-            
-        Returns:
-            str: The ID of the added document
-        """
-        try:
-            # Generate document ID if not provided
-            if not document_id:
-                document_id = f"doc_{datetime.utcnow().timestamp()}"
-            
-            # Get embedding for the content
-            embedding = await self._get_embeddings([content])
-            
-            # Add document to collection with embedding
-            self.vector_collection.add(
-                documents=[content],
-                metadatas=[metadata],
-                ids=[document_id],
-                embeddings=embedding
-            )
-            
-            logger.info(f"Added document {document_id} to knowledge base")
-            return document_id
-            
-        except Exception as e:
-            logger.error(f"Error adding document to knowledge base: {str(e)}")
-            raise
-            
-    async def search(self, 
-                    query: str, 
-                    n_results: int = 3,
-                    metadata_filter: Optional[Dict[str, Any]] = None) -> List[Dict[str, Any]]:
-        """Search the knowledge base for relevant documents.
-        
-        Args:
-            query: The search query
-            n_results: Number of results to return
-            metadata_filter: Optional metadata filter
-            
-        Returns:
-            List of documents with their metadata and scores
-        """
-        try:
-            # Get embedding for the query
-            query_embedding = await self._get_embeddings([query])
-            
-            # Perform search with embedding
-            results = self.vector_collection.query(
-                query_embeddings=query_embedding,
-                n_results=n_results,
-                where=metadata_filter
-            )
-            
-            # Format results
-            documents = []
-            for i in range(len(results['documents'][0])):
-                documents.append({
-                    "content": results['documents'][0][i],
-                    "metadata": results['metadatas'][0][i],
-                    "score": results['distances'][0][i],
-                    "source": "knowledge_base"
-                })
-            
-            return documents
-            
-        except Exception as e:
-            logger.error(f"Error searching knowledge base: {str(e)}")
-            return []
-            
-    async def update_document(self, 
-                            document_id: str, 
-                            content: Optional[str] = None,
-                            metadata: Optional[Dict[str, Any]] = None) -> bool:
-        """Update an existing document in the knowledge base.
-        
-        Args:
-            document_id: ID of the document to update
-            content: New content (optional)
-            metadata: New metadata (optional)
-            
-        Returns:
-            bool: True if update was successful
-        """
-        try:
-            # Get existing document
-            existing = self.vector_collection.get(ids=[document_id])
-            if not existing:
-                return False
-                
-            # Prepare update
-            update_data = {}
-            if content is not None:
-                update_data["documents"] = [content]
-                # Get new embedding if content is updated
-                update_data["embeddings"] = await self._get_embeddings([content])
-            if metadata is not None:
-                update_data["metadatas"] = [metadata]
-                
-            # Perform update
-            self.vector_collection.update(
-                ids=[document_id],
-                **update_data
-            )
-            
-            logger.info(f"Updated document {document_id} in knowledge base")
-            return True
-            
-        except Exception as e:
-            logger.error(f"Error updating document in knowledge base: {str(e)}")
-            return False
+            return None
             
     async def delete_document(self, document_id: str) -> bool:
-        """Delete a document from the knowledge base.
+        """Delete a document and all its chunks from the knowledge base.
         
         Args:
             document_id: ID of the document to delete
@@ -385,10 +311,182 @@ class VectorStore:
             bool: True if deletion was successful
         """
         try:
-            self.vector_collection.delete(ids=[document_id])
+            # Delete all chunks associated with the document
+            self.index.delete(
+                filter={"document_id": document_id}
+            )
             logger.info(f"Deleted document {document_id} from knowledge base")
             return True
             
         except Exception as e:
             logger.error(f"Error deleting document from knowledge base: {str(e)}")
-            return False 
+            return False
+
+    async def query_knowledge_base(self,
+                                 query: str,
+                                 n_results: int = 3,
+                                 min_score: float = 0.7,
+                                 metadata_filter: Optional[Dict[str, Any]] = None) -> tuple[List[SearchResult], bool]:
+        """Query knowledge base and determine if Grok API call is needed.
+        
+        Args:
+            query: Search query
+            n_results: Number of results to return
+            min_score: Minimum hybrid score threshold
+            metadata_filter: Optional metadata filter
+            
+        Returns:
+            Tuple of (search results, needs_grok_call)
+        """
+        try:
+            # Perform hybrid search
+            results = await self.hybrid_search(
+                query=query,
+                n_results=n_results,
+                metadata_filter=metadata_filter,
+                min_score=min_score
+            )
+            
+            # Convert to SearchResult objects
+            search_results = []
+            for result in results:
+                search_result = SearchResult(
+                    content=result["content"],
+                    metadata=result["metadata"],
+                    scores=result["scores"],
+                    matched_keywords=result["matched_keywords"],
+                    source=result["source"],
+                    is_relevant=result["scores"]["hybrid"] >= min_score
+                )
+                search_results.append(search_result)
+            
+            # Determine if Grok call is needed
+            needs_grok = len(search_results) == 0 or not any(r.is_relevant for r in search_results)
+            
+            return search_results, needs_grok
+            
+        except Exception as e:
+            logger.error(f"Error querying knowledge base: {str(e)}")
+            return [], True
+
+    async def upsert_grok_response(self, 
+                                 query: str, 
+                                 response: Dict[str, Any],
+                                 metadata: Optional[Dict[str, Any]] = None) -> Optional[str]:
+        """Upsert a Grok response with structured metadata for hybrid search.
+        
+        Args:
+            query: Original query
+            response: Grok API response
+            metadata: Additional metadata to store
+            
+        Returns:
+            Optional[str]: Document ID if successful, None otherwise
+        """
+        try:
+            # Generate a deterministic document ID
+            doc_id = f"grok_{datetime.utcnow().strftime('%Y%m%d_%H%M%S')}"
+            
+            # Extract text content from response
+            content = response.get("text", "")
+            if not content:
+                logger.error("No text content in Grok response")
+                return None
+                
+            # Extract keywords for hybrid search
+            keywords = self._extract_keywords(content)
+            
+            # Get topic from response metadata or use default
+            topic = response.get("metadata", {}).get("topic", "general")
+            if isinstance(topic, list):
+                topic = topic[0] if topic else "general"
+            
+            # Structure metadata for hybrid search
+            doc_metadata = {
+                "content": content,          # Store content for retrieval
+                "keywords": keywords,        # Keywords for hybrid search
+                "topic": topic,             # Topic from Grok response
+                "source": "grok_api",       # Source identifier
+                "type": "knowledge",        # Type of content
+                "query": query,             # Original query for reference
+                "timestamp": datetime.utcnow().isoformat()  # Timestamp as string
+            }
+            
+            # Add any additional metadata, ensuring all values are primitive types
+            if metadata:
+                for key, value in metadata.items():
+                    if isinstance(value, (str, int, float, bool)):
+                        doc_metadata[key] = value
+                    elif isinstance(value, list):
+                        # Convert list items to strings
+                        doc_metadata[key] = [str(item) for item in value]
+                    else:
+                        # Convert complex objects to string representation
+                        doc_metadata[key] = str(value)
+            
+            # Get embedding for the response text
+            embeddings = await self._get_embeddings([content])
+            if not embeddings:
+                logger.error("Failed to generate embeddings for Grok response")
+                return None
+            embedding = embeddings[0]
+            
+            # Prepare record in Pinecone v6.x format
+            record = {
+                "id": doc_id,
+                "values": embedding,
+                "metadata": doc_metadata
+            }
+            
+            # Log the metadata for debugging
+            logger.debug(f"Upserting with metadata: {doc_metadata}")
+            
+            # Upsert the record
+            self.index.upsert(vectors=[record])
+            
+            logger.info(f"Successfully upserted Grok response with ID: {doc_id}")
+            return doc_id
+            
+        except Exception as e:
+            logger.error(f"Error upserting Grok response: {str(e)}")
+            return None
+
+    async def get_similar_queries(self,
+                               query: str,
+                               n_results: int = 3,
+                               min_score: float = 0.7) -> List[Dict[str, Any]]:
+        """Find similar previous queries to avoid duplicate Grok calls.
+        
+        Args:
+            query: Current query
+            n_results: Number of similar queries to return
+            min_score: Minimum similarity score
+            
+        Returns:
+            List of similar queries with their Grok responses
+        """
+        try:
+            # Search only among Grok responses
+            metadata_filter = {"type": "grok_response"}
+            results = await self.hybrid_search(
+                query=query,
+                n_results=n_results,
+                metadata_filter=metadata_filter,
+                min_score=min_score
+            )
+            
+            # Format results to include original queries
+            similar_queries = []
+            for result in results:
+                similar_queries.append({
+                    "original_query": result["metadata"].get("query", ""),
+                    "response": result["content"],
+                    "timestamp": result["metadata"].get("timestamp", ""),
+                    "score": result["scores"]["hybrid"]
+                })
+            
+            return similar_queries
+            
+        except Exception as e:
+            logger.error(f"Error finding similar queries: {str(e)}")
+            return [] 
