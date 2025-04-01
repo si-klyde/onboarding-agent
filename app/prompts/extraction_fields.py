@@ -51,7 +51,7 @@ def build_extraction_prompt(fields_to_extract: List[str], context: Dict[str, Any
     """Build a complete extraction prompt based on fields and context."""
     prompt_parts = [
         "You are processing a user's message to extract any relevant onboarding information.",
-        "Look for information that matches any of our required fields, even if we weren't explicitly asking for it.",
+        "IMPORTANT: Only extract information for the fields specified below. Do not create new fields or use field names that aren't in the list.",
         "Return a JSON object with any fields you can confidently extract information for.",
         "\nRequired fields and their extraction rules:"
     ]
@@ -76,7 +76,12 @@ def build_extraction_prompt(fields_to_extract: List[str], context: Dict[str, Any
               for msg in sorted(context["recent_messages"], key=lambda x: x["order_index"])[-3:]]
         ])
     
-    prompt_parts.append("\nOnly include fields where you find relevant information. If you're not confident about a piece of information, don't include that field.")
-    prompt_parts.append("Format the response as valid JSON with field names as keys.")
+    prompt_parts.extend([
+        "\nIMPORTANT RULES:",
+        "1. Only include fields from the list above. Do not create new fields.",
+        "2. If you're not confident about a piece of information, don't include that field.",
+        "3. Format the response as valid JSON with field names as keys.",
+        "4. Field names must exactly match those in the list above."
+    ])
     
     return "\n".join(prompt_parts) 

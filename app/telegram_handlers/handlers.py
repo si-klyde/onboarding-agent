@@ -1,5 +1,6 @@
 import logging
 from telegram import Update
+from telegram.constants import ChatAction
 from telegram.ext import ContextTypes
 from ..openai_client.client import OpenAIClient
 from ..database.client import DatabaseClient
@@ -8,6 +9,8 @@ from ..prompts.onboarding import ONBOARDING_FIELDS
 from ..utils.context_builder import ContextBuilder
 from ..utils.vector_store import VectorStore
 from datetime import datetime
+import asyncio
+from typing import Dict, List, Optional
 
 logger = logging.getLogger(__name__)
 
@@ -18,6 +21,10 @@ class TelegramHandlers:
         self.db = db_client or DatabaseClient(self.session)
         self.vector_store = vector_store or VectorStore()  # Use provided instance or create new
         self.context_builder = ContextBuilder(self.db)
+        self.message_queues: Dict[str, List[str]] = {}  # Store messages for each user
+        self.processing_tasks: Dict[str, asyncio.Task] = {}  # Store processing tasks for each user
+        self.GRACE_PERIOD = 2  # Grace period in seconds
+        self.typing_tasks: Dict[str, asyncio.Task] = {}  # Store typing indicator tasks
 
     async def start(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
         """Send a message when the command /start is issued."""
@@ -72,13 +79,13 @@ class TelegramHandlers:
         
         await update.message.reply_text(help_message)
 
-    async def handle_message(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
-        """Handle incoming messages and process them with OpenAI."""
+    async def process_messages(self, user_id: str, messages: List[str], update: Update, context: ContextTypes.DEFAULT_TYPE):
+        """Process a batch of messages together."""
         try:
-            # Get the user's message and info
-            user_message = update.message.text
+            # Combine messages with newlines
+            combined_message = "\n".join(messages)
             user = update.effective_user
-            logger.info(f"📨 Received message from {user.first_name} (ID: {user.id}): '{user_message}'")
+            logger.info(f"📨 Processing {len(messages)} messages from {user.first_name} (ID: {user.id})")
             
             # Get or create user and session
             db_user = self.db.get_or_create_user(
@@ -93,23 +100,23 @@ class TelegramHandlers:
             context_dict = await self.context_builder.build_context(raw_context)
             unified_context = self.context_builder.build_context_from_raw(context_dict)
             
-            # Store user's message
+            # Store combined message
             self.db.add_message(
                 session_id=session.id,
                 sender="user",
-                content=user_message
+                content=combined_message
             )
             
             # Process message for any onboarding information
-            logger.info(f"🤔 Processing message: '{user_message[:50]}...'")
+            logger.info(f"🤔 Processing combined message: '{combined_message[:50]}...'")
             current_field = unified_context.onboarding_progress.current_field
             if current_field:
                 logger.info(f"🎯 Current field: {current_field}")
             
             # Only process user messages for onboarding information
-            if user_message:  # This is a user message
+            if combined_message:  # This is a user message
                 extracted_info = await self.openai_client.process_onboarding_response(
-                    message=user_message,
+                    message=combined_message,
                     context=unified_context,
                     fields_to_extract=[current_field] if current_field else None
                 )
@@ -181,7 +188,7 @@ class TelegramHandlers:
             logger.info("🔍 Checking context reference...")
             is_asking_about_context, referenced_fields, is_clarification, is_difficulty, should_query_grok = (
                 await self.openai_client.is_asking_about_context(
-                    message=user_message,
+                    message=combined_message,
                     context=unified_context
                 )
             )
@@ -214,7 +221,7 @@ class TelegramHandlers:
                     
                     # Query Grok directly
                     grok_response = await self.db.knowledge_base.grok_client.query(
-                        query=user_message,
+                        query=combined_message,
                         context=serializable_context,
                         temperature=0.7,
                         max_tokens=1000
@@ -223,11 +230,11 @@ class TelegramHandlers:
                     if grok_response and grok_response.get("text"):
                         logger.info("✨ Received Grok response")
                         await self.context_builder.add_grok_response(unified_context, {
-                            "id": f"grok_{datetime.now().strftime('%Y%m%d_%H%M%S')}_{hash(user_message)}",
+                            "id": f"grok_{datetime.now().strftime('%Y%m%d_%H%M%S')}_{hash(combined_message)}",
                             "text": grok_response["text"],
                             "metadata": {
                                 "source": "grok_api",
-                                "query": user_message,
+                                "query": combined_message,
                                 "timestamp": datetime.now().isoformat(),
                                 "context": serializable_context
                             }
@@ -240,7 +247,7 @@ class TelegramHandlers:
             # Generate conversational response
             logger.info("💭 Generating response...")
             bot_response = await self.openai_client.process_message(
-                user_message,
+                combined_message,
                 context=unified_context
             )
             
@@ -259,6 +266,141 @@ class TelegramHandlers:
             
         except Exception as e:
             logger.error(f"❌ Error: {str(e)}")
+            await update.message.reply_text(
+                "I apologize, but I encountered an error processing your message. Please try again."
+            )
+        finally:
+            # Clean up
+            if user_id in self.message_queues:
+                del self.message_queues[user_id]
+            if user_id in self.processing_tasks:
+                del self.processing_tasks[user_id]
+
+    async def show_typing(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+        """Show typing indicator while processing messages."""
+        try:
+            while True:
+                await context.bot.send_chat_action(
+                    chat_id=update.effective_chat.id,
+                    action=ChatAction.TYPING
+                )
+                await asyncio.sleep(4)  # Telegram requires re-sending the action every 4 seconds
+        except asyncio.CancelledError:
+            pass
+        except Exception as e:
+            logger.error(f"Error showing typing indicator: {str(e)}")
+
+    async def wait_for_typing_complete(self, update: Update, context: ContextTypes.DEFAULT_TYPE, user_id: str) -> bool:
+        """Wait for user to stop typing before processing messages."""
+        try:
+            # Initial grace period
+            logger.info(f"⏳ Waiting initial grace period of {self.GRACE_PERIOD} seconds...")
+            await asyncio.sleep(self.GRACE_PERIOD)
+            
+            # Check if user is still typing
+            while True:
+                # Get the last message timestamp
+                last_message = self.message_queues.get(user_id, [])[-1] if self.message_queues.get(user_id) else None
+                if not last_message:
+                    return False
+                
+                # Wait a bit to see if more messages arrive
+                await asyncio.sleep(0.5)
+                
+                # If no new messages in the last 0.5 seconds, wait one more grace period
+                if len(self.message_queues.get(user_id, [])) == len(self.message_queues.get(user_id, [])):
+                    logger.info("⌛ No new messages, waiting one more grace period...")
+                    await asyncio.sleep(self.GRACE_PERIOD)
+                    
+                    # Check one final time for new messages
+                    if len(self.message_queues.get(user_id, [])) == len(self.message_queues.get(user_id, [])):
+                        logger.info("✅ No new messages after grace period, proceeding with processing")
+                        return True
+                    else:
+                        logger.info("📨 New messages received during grace period, continuing to wait...")
+                
+        except asyncio.CancelledError:
+            logger.info("❌ Waiting cancelled - preserving message queue")
+            # Don't clear the message queue on cancellation
+            return False  # Return False to prevent processing when cancelled
+        except Exception as e:
+            logger.error(f"Error waiting for typing to complete: {str(e)}")
+            return False
+
+    async def handle_message(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+        """Handle incoming messages with grace period for multiple messages."""
+        try:
+            user = update.effective_user
+            user_id = str(user.id)
+            user_message = update.message.text
+            
+            # Initialize message queue for this user if not exists
+            if user_id not in self.message_queues:
+                self.message_queues[user_id] = []
+            
+            # Add message to queue
+            self.message_queues[user_id].append(user_message)
+            
+            # Cancel existing processing task if any
+            if user_id in self.processing_tasks:
+                # Store current messages before cancelling
+                current_messages = self.message_queues.get(user_id, [])
+                self.processing_tasks[user_id].cancel()
+                try:
+                    await self.processing_tasks[user_id]
+                except asyncio.CancelledError:
+                    pass
+                # Restore messages after cancellation
+                self.message_queues[user_id] = current_messages
+            
+            # Cancel existing typing task if any
+            if user_id in self.typing_tasks:
+                self.typing_tasks[user_id].cancel()
+                try:
+                    await self.typing_tasks[user_id]
+                except asyncio.CancelledError:
+                    pass
+            
+            # Create new processing task
+            async def delayed_processing():
+                try:
+                    # Start typing indicator
+                    self.typing_tasks[user_id] = asyncio.create_task(
+                        self.show_typing(update, context)
+                    )
+                    
+                    # Wait for user to stop typing
+                    typing_complete = await self.wait_for_typing_complete(update, context, user_id)
+                    if not typing_complete:
+                        logger.info(f"Processing cancelled for user {user_id} - typing not complete")
+                        return
+                    
+                    # Get all messages from queue
+                    messages = self.message_queues.get(user_id, [])
+                    
+                    # Process messages if any
+                    if messages:
+                        await self.process_messages(user_id, messages, update, context)
+                except asyncio.CancelledError:
+                    logger.info(f"Processing cancelled for user {user_id}")
+                    # Don't clear the message queue on cancellation
+                except Exception as e:
+                    logger.error(f"Error in delayed processing for user {user_id}: {str(e)}")
+                finally:
+                    # Cancel typing indicator
+                    if user_id in self.typing_tasks:
+                        self.typing_tasks[user_id].cancel()
+                        try:
+                            await self.typing_tasks[user_id]
+                        except asyncio.CancelledError:
+                            pass
+                        del self.typing_tasks[user_id]
+            
+            # Start new processing task
+            self.processing_tasks[user_id] = asyncio.create_task(delayed_processing())
+            
+        except Exception as e:
+            logger.error(f"❌ Error in handle_message: {str(e)}")
             await update.message.reply_text(
                 "I apologize, but I encountered an error processing your message. Please try again."
             ) 
