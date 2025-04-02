@@ -15,4 +15,7 @@ numpy==1.26.2
 pinecone>=6.0.0  # Updated to use latest v6.x API
 
 # Knowledge Base
-PyYAML==6.0.1  # For YAML file support 
+PyYAML==6.0.1  # For YAML file support
+
+# Text Processing
+nltk==3.8.1  # For text processing, stemming, and lemmatization 

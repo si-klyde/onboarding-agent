@@ -164,3 +164,8 @@ The bot guides users through a structured conversation, asking a series of quest
   - Secure API endpoints with proper authentication mechanisms.
 
 ---
+
+TO IMPLEMENT
+1. FIX PINECONE RETRIEVAL
+2. PERSONA
+3. COMPLETION STATUS RECOGNITION

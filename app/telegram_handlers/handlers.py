@@ -202,8 +202,7 @@ class TelegramHandlers:
                     # Check knowledge base first
                     search_results, needs_grok = await self.vector_store.query_knowledge_base(
                         query=combined_message,
-                        n_results=3,
-                        min_score=0.7  # Minimum relevance threshold
+                        n_results=3
                     )
                     
                     if search_results:
