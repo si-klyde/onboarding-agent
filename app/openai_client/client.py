@@ -141,7 +141,7 @@ class OpenAIClient:
             
             # Parse the response as JSON
             try:
-                extracted_info = eval(response.choices[0].message.content)
+                extracted_info = json.loads(response.choices[0].message.content)
                 if extracted_info:
                     # Filter out fields that weren't requested
                     if fields_to_extract:
@@ -159,7 +159,7 @@ class OpenAIClient:
                 else:
                     logger.info("No relevant information found in message")
                 return extracted_info
-            except Exception as e:
+            except json.JSONDecodeError as e:
                 logger.error(f"Error parsing extracted information: {str(e)}")
                 return {}
             
