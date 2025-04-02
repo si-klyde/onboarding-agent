@@ -3,7 +3,13 @@
 from dataclasses import dataclass, field
 from typing import List, Dict, Any, Optional, Union
 from datetime import datetime
-from ..database.models import ConversationStatus
+from ..database.models import (
+    User,
+    ConversationSession,
+    Message,
+    OnboardingField,
+    OnboardingProgress
+)
 from ..prompts.onboarding import (
     ONBOARDING_SEQUENCE,
     ONBOARDING_FIELDS,
@@ -29,8 +35,8 @@ class GrokResponse:
 @dataclass
 class UserContext:
     """User information context."""
-    telegram_id: str
-    name: str
+    telegram_id: int
+    handle: str
     username: Optional[str] = None
 
 @dataclass
@@ -51,13 +57,13 @@ class FieldValue:
     last_updated: Optional[datetime] = None
 
 @dataclass
-class OnboardingProgress:
+class OnboardingProgressContext:
     """Tracks onboarding progress with field values and metadata."""
-    fields: Dict[str, FieldValue] = field(default_factory=dict)
     current_field: Optional[str] = None
-    is_interrupted: bool = False
-    last_onboarding_field: Optional[str] = None
-    completion_status: Dict[str, bool] = field(default_factory=dict)
+    field_type: Optional[str] = None
+    progress_index: int = 0
+    is_complete: bool = False
+    fields: Dict[str, FieldValue] = field(default_factory=dict)
 
     @property
     def completed_fields(self) -> List[str]:
@@ -80,11 +86,10 @@ class OnboardingProgress:
 class UnifiedContext:
     """Complete conversation context combining all components."""
     conversation_id: int
-    state: ConversationStatus
+    state: str
     created_at: datetime
-    updated_at: datetime
     user: UserContext
-    onboarding_progress: OnboardingProgress
+    onboarding_progress: OnboardingProgressContext
     recent_messages: List[MessageContext] = field(default_factory=list)
     current_grok_response: Optional[GrokResponse] = None  # Only store current response
 
@@ -106,84 +111,22 @@ class UnifiedContext:
         field_data = self.onboarding_progress.fields.get(field_name)
         return field_data.is_complete if field_data else False
 
-    def build_prompt_context(self) -> str:
-        """Build a formatted context string for prompts."""
-        prompt_parts = []
-
-        # Add conversation history
-        if self.recent_messages:
-            prompt_parts.extend([
-                "Previous conversation:",
-                *self.formatted_history,
-                ""
-            ])
-
-        # Add current Grok response if available
-        if self.current_grok_response:
-            prompt_parts.extend([
-                "Additional context from Grok:",
-                f"- {self.current_grok_response.text}",
-                ""
-            ])
-
-        # Add onboarding progress
-        prompt_parts.append("Information gathered so far:")
-        for field_name, field_value in self.onboarding_progress.fields.items():
-            if field_value.is_complete:
-                value = field_value.value
-                if field_value.is_array:
-                    value = ", ".join(value)
-                prompt_parts.append(f"- {field_name}: {value}")
-
-        # Add missing fields
-        missing_fields = self.onboarding_progress.missing_fields
-        if missing_fields:
-            prompt_parts.extend([
-                "",
-                "Priority fields to gather (but don't list to user):"
-            ])
-            for field in missing_fields:
-                field_config = get_field(field)
-                prompt_parts.append(f"- {field}: {field_config['question']}")
-
-            # Add specific guidance
-            if not self.get_field_value("name"):
-                prompt_parts.append(
-                    "\nSince we don't have their name yet, try to naturally ask for it if the conversation allows."
-                )
-            elif len(missing_fields) > 1:
-                prompt_parts.append(
-                    f"\nFocus on gathering information about their {missing_fields[0]} while keeping the conversation natural."
-                )
-
-        return "\n".join(prompt_parts)
-
     def to_dict(self) -> Dict[str, Any]:
         """Convert the context to a dictionary format for JSON serialization."""
         return {
             "conversation_id": self.conversation_id,
-            "state": self.state.value,
+            "state": self.state,
             "created_at": self.created_at.isoformat(),
-            "updated_at": self.updated_at.isoformat(),
             "user": {
                 "telegram_id": self.user.telegram_id,
-                "name": self.user.name,
+                "handle": self.user.handle,
                 "username": self.user.username
             } if self.user else None,
             "onboarding_progress": {
                 "current_field": self.onboarding_progress.current_field,
-                "is_interrupted": self.onboarding_progress.is_interrupted,
-                "last_onboarding_field": self.onboarding_progress.last_onboarding_field,
-                "completion_status": self.onboarding_progress.completion_status,
-                "fields": {
-                    name: {
-                        "value": value.value,
-                        "is_array": value.is_array,
-                        "is_complete": value.is_complete,
-                        "last_updated": value.last_updated.isoformat() if value.last_updated else None
-                    }
-                    for name, value in self.onboarding_progress.fields.items()
-                }
+                "field_type": self.onboarding_progress.field_type,
+                "progress_index": self.onboarding_progress.progress_index,
+                "is_complete": self.onboarding_progress.is_complete
             },
             "recent_messages": [
                 {
@@ -207,28 +150,22 @@ class ContextBuilder:
     """Builds and manages unified conversation context."""
 
     def __init__(self, db_client: DatabaseClient):
+        logger.debug("🔄 Initializing ContextBuilder")
         self.db_client = db_client
         self.array_fields = set(get_array_fields())
         self.single_fields = set(get_single_fields())
         self.required_fields = set(get_required_fields())
-        self.context = {
-            "session_info": {},
-            "onboarding_state": {},
-            "conversation_history": [],
-            "current_field": None,
-            "field_history": {},
-            "metadata": {},
-            "rag_context": [],
-            "current_grok_response": None  # Only store current response
-        }
+        logger.debug("✅ ContextBuilder initialized")
 
     def get_field_config(self, field_name: str) -> Optional[Dict[str, Any]]:
         """Get the configuration for a specific field from ONBOARDING_FIELDS."""
         return ONBOARDING_FIELDS.get(field_name)
 
-    async def build_context(self, session_id: Union[str, int]) -> Dict[str, Any]:
+    async def build_context(self, session_id: Union[str, int]) -> UnifiedContext:
         """Build unified context for the current conversation"""
         try:
+            logger.debug(f"🔍 Building context for session {session_id}")
+            
             # Convert session_id to int if it's a string
             if isinstance(session_id, dict):
                 session_id = session_id.get('session_id')
@@ -237,270 +174,199 @@ class ContextBuilder:
             # Get session info
             session = self.db_client.get_session(session_id)
             if not session:
-                logger.error(f"Session {session_id} not found")
+                logger.error(f"❌ Session {session_id} not found")
                 return None
                 
             # Get messages
             messages = self.db_client.get_session_history(session_id)
             
-            # Get fields
-            fields = self.db_client.get_session_fields(session_id)
+            # Get onboarding fields
+            fields = self.db_client.get_user_onboarding_fields(session.user_id)
             
-            # Build context
-            metadata = session.metadata or {}
-            context = {
-                "conversation_id": session.id,
-                "state": session.status,
-                "created_at": session.started_at,
-                "updated_at": session.updated_at,
-                "user": {
-                    "telegram_id": session.user.telegram_id,
-                    "name": session.user.name,
-                    "username": session.user.username
-                },
-                "onboarding_progress": {
-                    "current_field": metadata.get("current_field") if isinstance(metadata, dict) else None,
-                    "is_interrupted": metadata.get("is_interrupted", False) if isinstance(metadata, dict) else False,
-                    "last_onboarding_field": metadata.get("last_onboarding_field") if isinstance(metadata, dict) else None,
-                    "completion_status": metadata.get("completion_status", {}) if isinstance(metadata, dict) else {}
-                },
-                "recent_messages": [
-                    {
-                        "message_id": msg.id,
-                        "sender": msg.sender,
-                        "content": msg.content,
-                        "timestamp": msg.timestamp,
-                        "order_index": idx
-                    }
-                    for idx, msg in enumerate(messages)
-                    if msg.sender == "user"  # Only include user messages in context
-                ]
-            }
+            # Get onboarding progress
+            progress = self.db_client.get_user_onboarding_progress(session.user_id)
             
-            # Add field values
-            for field in fields:
-                field_name = field.field_name
-                if field_name not in context["onboarding_progress"]:
-                    context["onboarding_progress"][field_name] = []
-                context["onboarding_progress"][field_name].append(field.field_value)
+            # Build user context
+            user_context = UserContext(
+                telegram_id=session.user.telegram_id,
+                handle=session.user.handle,
+                username=session.user.username
+            )
             
-            logger.info(f"Built context for session {session_id}")
+            # Build onboarding progress context
+            onboarding_progress = OnboardingProgressContext(
+                current_field=progress.current_field if progress else None,
+                field_type=progress.field_type if progress else None,
+                progress_index=progress.progress_index if progress else 0,
+                is_complete=progress.is_complete if progress else False
+            )
+            
+            # Add field values to onboarding progress
+            if fields:
+                for field in fields:
+                    field_config = self.get_field_config(field.field_name)
+                    is_array = field_config.get('is_array', False) if field_config else False
+                    onboarding_progress.fields[field.field_name] = FieldValue(
+                        value=field.answer,
+                        is_array=is_array,
+                        is_complete=True,
+                        last_updated=field.updated_at
+                    )
+            
+            # Build message contexts
+            message_contexts = []
+            for idx, msg in enumerate(messages):
+                message_contexts.append(MessageContext(
+                    message_id=msg.id,
+                    sender=msg.sender,
+                    content=msg.content,
+                    timestamp=msg.created_at,
+                    order_index=idx
+                ))
+            
+            # Create unified context
+            context = UnifiedContext(
+                conversation_id=session.id,
+                state=session.status,
+                created_at=session.started_at,
+                user=user_context,
+                onboarding_progress=onboarding_progress,
+                recent_messages=message_contexts
+            )
+            
+            logger.debug(f"✅ Successfully built context for session {session_id}")
             return context
             
         except Exception as e:
-            logger.error(f"Error building context: {str(e)}")
-            return self.context
-
-    def update_context(self, updates: Dict[str, Any]) -> None:
-        """Update context with new information"""
-        try:
-            for key, value in updates.items():
-                if key in self.context:
-                    if isinstance(self.context[key], dict):
-                        self.context[key].update(value)
-                    else:
-                        self.context[key] = value
-                else:
-                    self.context[key] = value
-                    
-            logger.info("Context updated successfully")
-            
-        except Exception as e:
-            logger.error(f"Error updating context: {str(e)}")
-
-    def get_context(self) -> Dict[str, Any]:
-        """Get current context"""
-        return self.context
-
-    def clear_context(self) -> None:
-        """Clear all context"""
-        self.context = {
-            "session_info": {},
-            "onboarding_state": {},
-            "conversation_history": [],
-            "current_field": None,
-            "field_history": {},
-            "metadata": {},
-            "rag_context": [],
-            "current_grok_response": None
-        }
-        logger.info("Context cleared")
-
-    def build_context_from_raw(self, raw_context: Dict[str, Any]) -> UnifiedContext:
-        """Build a unified context from raw database context."""
-        # Extract user context
-        user = UserContext(
-            telegram_id=raw_context["user"]["telegram_id"],
-            name=raw_context["user"]["name"],
-            username=raw_context["user"].get("username")
-        ) if raw_context.get("user") else None
-
-        # Process onboarding progress
-        progress = raw_context.get("onboarding_progress", {})
-        onboarding_progress = OnboardingProgress(
-            current_field=progress.get("current_field"),
-            is_interrupted=progress.get("is_interrupted", False),
-            last_onboarding_field=progress.get("last_onboarding_field"),
-            completion_status=progress.get("completion_status", {})
-        )
-
-        # Process field values
-        for field_name in ONBOARDING_SEQUENCE:
-            field_config = get_field(field_name)
-            if not field_config:
-                continue
-
-            value = progress.get(field_name)
-            is_array = field_config["is_array"]
-
-            # Ensure proper type for array fields
-            if is_array and value is not None:
-                if isinstance(value, str):
-                    value = [value]
-                elif not isinstance(value, list):
-                    value = []
-
-            # Determine completion status
-            is_complete = False
-            if value is not None:
-                if is_array:
-                    is_complete = len(value) > 0
-                else:
-                    is_complete = bool(value)
-
-            onboarding_progress.fields[field_name] = FieldValue(
-                value=value,
-                is_array=is_array,
-                is_complete=is_complete
-            )
-
-        # Process messages
-        messages = [
-            MessageContext(
-                message_id=msg["message_id"],
-                sender=msg["sender"],
-                content=msg["content"],
-                timestamp=msg["timestamp"],
-                order_index=msg["order_index"]
-            )
-            for msg in raw_context.get("recent_messages", [])
-        ]
-
-        # Process current Grok response if available
-        current_grok_response = None
-        if raw_context.get("current_grok_response"):
-            response_data = raw_context["current_grok_response"]
-            current_grok_response = GrokResponse(
-                id=response_data["id"],
-                text=response_data["text"],
-                metadata=response_data["metadata"],
-                timestamp=response_data["timestamp"]
-            )
-
-        return UnifiedContext(
-            conversation_id=raw_context["conversation_id"],
-            state=raw_context["state"],
-            created_at=raw_context["created_at"],
-            updated_at=raw_context["updated_at"],
-            user=user,
-            onboarding_progress=onboarding_progress,
-            recent_messages=messages,
-            current_grok_response=current_grok_response
-        )
+            logger.error(f"❌ Error building context: {str(e)}")
+            raise
 
     def update_field_value(self, context: UnifiedContext, field_name: str, 
                          new_value: Union[str, List[str]]) -> bool:
-        """Update a field value in the context.
+        """Update a field value in the context and database.
         
         Returns:
             bool: True if the value was updated, False if it was unchanged or invalid.
         """
-        field_data = context.onboarding_progress.fields.get(field_name)
-        if not field_data:
+        try:
+            logger.debug(f"🔄 Updating field value for {field_name}")
+            
+            field_config = self.get_field_config(field_name)
+            if not field_config:
+                logger.warning(f"⚠️ No configuration found for field {field_name}")
+                return False
+
+            is_array = field_config.get("is_array", False)
+            
+            # Update database
+            success = self.db_client.update_onboarding_field(
+                user_id=context.user.telegram_id,
+                field_name=field_name,
+                answer=new_value
+            )
+            
+            if not success:
+                logger.error(f"❌ Failed to update field {field_name} in database")
+                return False
+                
+            # Update context
+            if is_array:
+                current_values = context.onboarding_progress.fields.get(field_name, FieldValue(value=[], is_array=True)).value or []
+                new_values = [new_value] if isinstance(new_value, str) else new_value
+                
+                # Clean and validate new values
+                cleaned_values = []
+                for val in new_values:
+                    cleaned_val = val.strip()
+                    if not cleaned_val:
+                        continue
+                        
+                    # Check for semantic duplicates
+                    val_lower = cleaned_val.lower()
+                    is_duplicate = any(
+                        existing.lower() == val_lower or
+                        val_lower in existing.lower() or
+                        existing.lower() in val_lower
+                        for existing in current_values
+                    )
+                    
+                    if not is_duplicate:
+                        cleaned_values.append(cleaned_val)
+                        
+                if cleaned_values:
+                    context.onboarding_progress.fields[field_name] = FieldValue(
+                        value=current_values + cleaned_values,
+                        is_array=True,
+                        is_complete=True,
+                        last_updated=datetime.utcnow()
+                    )
+            else:
+                if isinstance(new_value, str):
+                    cleaned_value = new_value.strip()
+                    if cleaned_value:
+                        context.onboarding_progress.fields[field_name] = FieldValue(
+                            value=cleaned_value,
+                            is_array=False,
+                            is_complete=True,
+                            last_updated=datetime.utcnow()
+                        )
+                        
+            logger.info(f"✅ Successfully updated field {field_name}")
+            return True
+            
+        except Exception as e:
+            logger.error(f"❌ Error updating field value: {str(e)}")
             return False
 
-        if field_data.is_array:
-            # Handle array fields
-            current_values = field_data.value or []
-            new_values = [new_value] if isinstance(new_value, str) else new_value
-
-            # Clean and validate new values
-            cleaned_values = []
-            for val in new_values:
-                cleaned_val = val.strip()
-                if not cleaned_val:
-                    continue
-
-                # Check for semantic duplicates
-                val_lower = cleaned_val.lower()
-                is_duplicate = any(
-                    existing.lower() == val_lower or
-                    val_lower in existing.lower() or
-                    existing.lower() in val_lower
-                    for existing in current_values
-                )
-
-                if not is_duplicate:
-                    cleaned_values.append(cleaned_val)
-
-            if cleaned_values:
-                field_data.value = current_values + cleaned_values
-                field_data.is_complete = True
-                field_data.last_updated = datetime.utcnow()
-                return True
-
-        else:
-            # Handle single-value fields
-            if isinstance(new_value, str):
-                cleaned_value = new_value.strip()
-                if cleaned_value and cleaned_value != field_data.value:
-                    field_data.value = cleaned_value
-                    field_data.is_complete = True
-                    field_data.last_updated = datetime.utcnow()
-                    return True
-
-        return False
-
-    def get_next_field(self, context: UnifiedContext) -> Optional[str]:
-        """Get the next field to gather information for."""
-        current = context.onboarding_progress.current_field
-        if not current:
-            return context.onboarding_progress.missing_fields[0] if context.onboarding_progress.missing_fields else None
-
+    def get_next_field(self, progress) -> Optional[str]:
+        """Get the next field in the onboarding sequence."""
         try:
-            current_index = ONBOARDING_SEQUENCE.index(current)
-            for field in ONBOARDING_SEQUENCE[current_index + 1:]:
-                if field in context.onboarding_progress.missing_fields:
-                    return field
-            return None
+            logger.debug(f"🔍 Getting next field after {progress.current_field}")
+            
+            # Get current index in sequence
+            current_index = ONBOARDING_SEQUENCE.index(progress.current_field) if progress.current_field in ONBOARDING_SEQUENCE else -1
+            
+            # Get next field
+            next_index = current_index + 1
+            if next_index < len(ONBOARDING_SEQUENCE):
+                next_field = ONBOARDING_SEQUENCE[next_index]
+                logger.debug(f"✅ Found next field: {next_field}")
+                return next_field
+            else:
+                logger.info("ℹ️ No more fields in sequence")
+                return None
+                
         except ValueError:
-            return context.onboarding_progress.missing_fields[0] if context.onboarding_progress.missing_fields else None 
+            logger.error(f"❌ Current field {progress.current_field} not found in sequence")
+            return ONBOARDING_SEQUENCE[0] if ONBOARDING_SEQUENCE else None
+        except Exception as e:
+            logger.error(f"❌ Error getting next field: {str(e)}")
+            return None
 
     async def add_rag_context(self, query: str, retrieved_docs: List[Dict[str, Any]]) -> None:
-        """Add retrieved documents from RAG to the context.
-        
-        Args:
-            query: The query that was used for retrieval
-            retrieved_docs: List of documents with their metadata and content
-        """
-        self.context["rag_context"] = [
-            {
-                "content": doc.get("content", ""),
-                "metadata": doc.get("metadata", {}),
-                "score": doc.get("score", 0.0),
-                "source": doc.get("source", "unknown")
-            }
-            for doc in retrieved_docs
-        ]
+        """Add retrieved documents from RAG to the context."""
+        try:
+            logger.debug("🔄 Adding RAG context")
+            self.context["rag_context"] = [
+                {
+                    "content": doc.get("content", ""),
+                    "metadata": doc.get("metadata", {}),
+                    "score": doc.get("score", 0.0),
+                    "source": doc.get("source", "unknown")
+                }
+                for doc in retrieved_docs
+            ]
+            logger.info(f"✅ Added {len(retrieved_docs)} RAG documents to context")
+            
+        except Exception as e:
+            logger.error(f"❌ Error adding RAG context: {str(e)}")
+            raise
 
     async def add_grok_response(self, context: UnifiedContext, grok_response: Dict[str, Any]) -> None:
-        """Add a Grok response to the context.
-        
-        Args:
-            context: The current unified context
-            grok_response: The response from the Grok API
-        """
+        """Add a Grok response to the context."""
         try:
+            logger.debug("🔄 Adding Grok response to context")
+            
             # Create GrokResponse object
             response = GrokResponse(
                 id=grok_response["id"],
@@ -512,77 +378,74 @@ class ContextBuilder:
             # Update current response
             context.current_grok_response = response
             
-            # Update the context dictionary
-            self.context["current_grok_response"] = {
-                "id": response.id,
-                "text": response.text,
-                "metadata": response.metadata,
-                "timestamp": response.timestamp.isoformat()
-            }
-            
-            logger.info(f"Added Grok response to context: {response.id}")
+            logger.info(f"✅ Added Grok response {response.id} to context")
             
         except Exception as e:
-            logger.error(f"Error adding Grok response to context: {str(e)}")
+            logger.error(f"❌ Error adding Grok response to context: {str(e)}")
             raise
 
     def build_prompt_context(self) -> str:
         """Build a formatted context string for prompts."""
-        prompt_parts = []
+        try:
+            logger.debug("🔄 Building prompt context")
+            prompt_parts = []
 
-        # Add conversation history
-        if self.recent_messages:
-            prompt_parts.extend([
-                "Previous conversation:",
-                *self.formatted_history,
-                ""
-            ])
+            # Add conversation history
+            if self.recent_messages:
+                prompt_parts.extend([
+                    "Previous conversation:",
+                    *self.formatted_history,
+                    ""
+                ])
 
-        # Add RAG context if available
-        if self.context.get("rag_context"):
-            prompt_parts.extend([
-                "Relevant retrieved information:",
-                *[f"- {doc['content']} (Source: {doc['source']})" 
-                  for doc in self.context["rag_context"]],
-                ""
-            ])
+            # Add RAG context if available
+            if self.context.get("rag_context"):
+                prompt_parts.extend([
+                    "Relevant retrieved information:",
+                    *[f"- {doc['content']} (Source: {doc['source']})" 
+                      for doc in self.context["rag_context"]],
+                    ""
+                ])
 
-        # Add current Grok response if available
-        if self.context.get("current_grok_response"):
-            prompt_parts.extend([
-                "Additional context from Grok:",
-                f"- {self.context['current_grok_response']['text']}",
-                ""
-            ])
+            # Add current Grok response if available
+            if self.context.get("current_grok_response"):
+                prompt_parts.extend([
+                    "Additional context from Grok:",
+                    f"- {self.context['current_grok_response']['text']}",
+                    ""
+                ])
 
-        # Add onboarding progress
-        prompt_parts.append("Information gathered so far:")
-        for field_name, field_value in self.onboarding_progress.fields.items():
-            if field_value.is_complete:
-                value = field_value.value
-                if field_value.is_array:
-                    value = ", ".join(value)
-                prompt_parts.append(f"- {field_name}: {value}")
+            # Add onboarding progress
+            prompt_parts.append("Information gathered so far:")
+            for field_name, field_value in self.onboarding_progress.fields.items():
+                if field_value.is_complete:
+                    value = field_value.value
+                    if field_value.is_array:
+                        value = ", ".join(value)
+                    prompt_parts.append(f"- {field_name}: {value}")
 
-        # Add missing fields
-        missing_fields = self.onboarding_progress.missing_fields
-        if missing_fields:
-            prompt_parts.extend([
-                "",
-                "Priority fields to gather (but don't list to user):"
-            ])
-            for field in missing_fields:
-                field_config = get_field(field)
-                prompt_parts.append(f"- {field}: {field_config['question']}")
+            # Add missing fields
+            missing_fields = self.onboarding_progress.missing_fields
+            if missing_fields:
+                prompt_parts.extend([
+                    "",
+                    "Priority fields to gather (but don't list to user):"
+                ])
+                for field in missing_fields:
+                    field_config = get_field(field)
+                    prompt_parts.append(f"- {field}: {field_config['question']}")
 
-            # Add specific guidance
-            if not self.get_field_value("name"):
-                prompt_parts.append(
-                    "\nSince we don't have their name yet, try to naturally ask for it if the conversation allows."
-                )
-            elif len(missing_fields) > 1:
-                prompt_parts.append(
-                    f"\nFocus on gathering information about their {missing_fields[0]} while keeping the conversation natural."
-                )
+                # Add specific guidance
+                if len(missing_fields) > 0:
+                    first_missing_field = missing_fields[0]
+                    field_config = get_field(first_missing_field)
+                    prompt_parts.append(
+                        f"\nFocus on gathering information about their {first_missing_field} while keeping the conversation natural."
+                    )
 
-        return "\n".join(prompt_parts) 
+            logger.info("✅ Built prompt context")
+            return "\n".join(prompt_parts)
+            
+        except Exception as e:
+            logger.error(f"❌ Error building prompt context: {str(e)}")
+            return "" 

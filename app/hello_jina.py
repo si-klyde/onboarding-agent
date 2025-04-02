@@ -10,7 +10,8 @@ from telegram.ext import Application, CommandHandler, MessageHandler, filters
 from .openai_client.client import OpenAIClient
 from .telegram_handlers.handlers import TelegramHandlers
 from .database.client import DatabaseClient
-from .database.models import init_db, create_database, get_db
+from .database.init_db import init_db
+from .database.models import get_db
 from .utils.vector_store import VectorStore
 from pathlib import Path
 
@@ -209,8 +210,7 @@ def main():
     try:
         # Initialize database
         logger.info("🗄️ Initializing database...")
-        create_database()  # Create database if it doesn't exist
-        init_db()  # Create tables if they don't exist
+        engine = init_db()  # This will create database and tables if they don't exist
         logger.info("✅ Database initialized successfully")
 
         # Initialize ChromaDB

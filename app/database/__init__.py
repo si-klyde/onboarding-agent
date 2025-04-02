@@ -2,18 +2,26 @@
 Database module for short-term memory storage using PostgreSQL
 """
 
-from .config import DATABASE_URL
-from .models import init_db, get_db, ConversationSession, Message, User, ConversationStatus, OnboardingField
+from .models import (
+    Base,
+    User,
+    ConversationSession,
+    Message,
+    OnboardingField,
+    OnboardingProgress,
+    get_db
+)
+from .init_db import init_db
 from .client import DatabaseClient
 
 __all__ = [
-    'init_db',
-    'get_db',
-    'DatabaseClient',
+    'Base',
+    'User',
     'ConversationSession',
     'Message',
-    'User',
-    'ConversationStatus',
     'OnboardingField',
-    'DATABASE_URL'
+    'OnboardingProgress',
+    'init_db',
+    'get_db',
+    'DatabaseClient'
 ] 

@@ -4,7 +4,7 @@ from telegram.constants import ChatAction
 from telegram.ext import ContextTypes
 from ..openai_client.client import OpenAIClient
 from ..database.client import DatabaseClient
-from ..database.models import get_db, ConversationStatus
+from ..database.models import get_db
 from ..prompts.onboarding import ONBOARDING_FIELDS
 from ..utils.context_builder import ContextBuilder
 from ..utils.vector_store import VectorStore
@@ -16,6 +16,7 @@ logger = logging.getLogger(__name__)
 
 class TelegramHandlers:
     def __init__(self, openai_client: OpenAIClient, vector_store: VectorStore = None, db_client: DatabaseClient = None):
+        logger.debug("🔄 Initializing TelegramHandlers")
         self.openai_client = openai_client
         self.session = next(get_db())
         self.db = db_client or DatabaseClient(self.session)
@@ -25,59 +26,89 @@ class TelegramHandlers:
         self.processing_tasks: Dict[str, asyncio.Task] = {}  # Store processing tasks for each user
         self.GRACE_PERIOD = 2  # Grace period in seconds
         self.typing_tasks: Dict[str, asyncio.Task] = {}  # Store typing indicator tasks
+        logger.debug("✅ TelegramHandlers initialized")
 
     async def start(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
         """Send a message when the command /start is issued."""
         user = update.effective_user
         logger.info(f"👋 New user started: {user.first_name} (ID: {user.id})")
         
-        # Create or get user in database
-        db_user = self.db.get_or_create_user(
-            telegram_id=str(user.id),
-            username=user.username,
-            name=user.first_name
-        )
-        
-        # Create new session
-        session = self.db.get_or_create_session(str(user.id))
-        
-        # Get first onboarding question
-        next_question = self.db.get_next_onboarding_prompt(session.id)
-        
-        welcome_message = (
-            f'Hi {user.first_name}! I am the Growgami Onboarding Bot. '
-            'I can help guide you through our onboarding process. '
-            f'{next_question if next_question else "Just send me a message and I\'ll help you get started!"}'
-        )
-        
-        await update.message.reply_text(welcome_message)
+        try:
+            # Create or get user in database
+            db_user = self.db.get_or_create_user(
+                telegram_id=user.id,
+                username=user.username,
+                handle=user.first_name
+            )
+            logger.info(f"✅ User record created/retrieved: {db_user.id}")
+            
+            # Create new session
+            session = self.db.get_or_create_session(db_user.id)
+            logger.info(f"✅ New session created: {session.id}")
+            
+            # Initialize onboarding progress
+            first_field = ONBOARDING_FIELDS[0] if ONBOARDING_FIELDS else None
+            if first_field:
+                logger.info(f"🔄 Initializing onboarding progress with first field: {first_field}")
+                self.db.update_onboarding_progress(
+                    user_id=db_user.id,
+                    current_field=first_field,
+                    field_type="string",
+                    progress_index=0
+                )
+            
+            welcome_message = (
+                f'Hi {user.first_name}! I am the Growgami Onboarding Bot. '
+                'I can help guide you through our onboarding process. '
+                f'{"Just send me a message and I\'ll help you get started!"}'
+            )
+            
+            await update.message.reply_text(welcome_message)
+            logger.info(f"✅ Welcome message sent to user {user.id}")
+            
+        except Exception as e:
+            logger.error(f"❌ Error in start command: {str(e)}")
+            await update.message.reply_text(
+                "I apologize, but I encountered an error starting the conversation. Please try again."
+            )
 
     async def help_command(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
         """Send a message when the command /help is issued."""
         user = update.effective_user
         logger.info(f"❓ Help requested by: {user.first_name} (ID: {user.id})")
         
-        # Update user's last active time
-        self.db.update_user_last_active(str(user.id))
-        
-        # Get current session and build context
-        session = self.db.get_user_active_session(str(user.id))
-        if session:
-            raw_context = self.db.get_session_context(session.id)
-            unified_context = self.context_builder.build_context(raw_context)
-            next_question = self.db.get_next_onboarding_prompt(session.id)
+        try:
+            # Get user and active session
+            db_user = self.db.get_or_create_user(
+                telegram_id=user.id,
+                username=user.username,
+                handle=user.first_name
+            )
+            session = self.db.get_user_active_session(db_user.id)
             
-            help_message = (
-                'I am here to help guide you through the Growgami onboarding process. '
-                f'{next_question if next_question else "Just send me a message and I\'ll help you get started!"}'
+            if session:
+                # Get onboarding progress
+                progress = self.db.get_user_onboarding_progress(db_user.id)
+                current_field = progress.current_field if progress else None
+                
+                help_message = (
+                    'I am here to help guide you through the Growgami onboarding process. '
+                    f'{"Just send me a message and I\'ll help you get started!"}'
+                )
+            else:
+                help_message = (
+                    'I am here to help guide you through the Growgami onboarding process. '
+                    'Just send me a message and I\'ll help you get started!'
+                )
+            
+            await update.message.reply_text(help_message)
+            logger.info(f"✅ Help message sent to user {user.id}")
+            
+        except Exception as e:
+            logger.error(f"❌ Error in help command: {str(e)}")
+            await update.message.reply_text(
+                "I apologize, but I encountered an error processing your help request. Please try again."
             )
-        else:
-            help_message = (
-                'I am here to help guide you through the Growgami onboarding process. '
-                'Just send me a message and I\'ll help you get started!'
-            )
-        
-        await update.message.reply_text(help_message)
 
     async def process_messages(self, user_id: str, messages: List[str], update: Update, context: ContextTypes.DEFAULT_TYPE):
         """Process a batch of messages together."""
@@ -89,16 +120,11 @@ class TelegramHandlers:
             
             # Get or create user and session
             db_user = self.db.get_or_create_user(
-                telegram_id=str(user.id),
+                telegram_id=user.id,
                 username=user.username,
-                name=user.first_name
+                handle=user.first_name
             )
-            session = self.db.get_or_create_session(db_user.telegram_id)
-            
-            # Get session context and build unified context
-            raw_context = self.db.get_session_context(session.id)
-            context_dict = await self.context_builder.build_context(raw_context)
-            unified_context = self.context_builder.build_context_from_raw(context_dict)
+            session = self.db.get_or_create_session(db_user.id)
             
             # Store combined message
             self.db.add_message(
@@ -106,83 +132,87 @@ class TelegramHandlers:
                 sender="user",
                 content=combined_message
             )
+            logger.info(f"✅ Stored user message in session {session.id}")
             
-            # Process message for any onboarding information
-            logger.info(f"🤔 Processing combined message: '{combined_message[:50]}...'")
-            current_field = unified_context.onboarding_progress.current_field
-            if current_field:
-                logger.info(f"🎯 Current field: {current_field}")
+            # Build unified context
+            unified_context = await self.context_builder.build_context(session.id)
+            if not unified_context:
+                logger.error("❌ Failed to build context")
+                await update.message.reply_text(
+                    "I apologize, but I encountered an error processing your message. Please try again."
+                )
+                return
             
-            # Only process user messages for onboarding information
-            if combined_message:  # This is a user message
+            # Get onboarding progress
+            progress = self.db.get_user_onboarding_progress(db_user.id)
+            if not progress:
+                logger.info("ℹ️ No onboarding progress found for user")
+            
+            if progress:
+                logger.info(f"🎯 Current onboarding field: {progress.current_field}")
+                
+                # Process message for onboarding information
                 extracted_info = await self.openai_client.process_onboarding_response(
                     message=combined_message,
                     context=unified_context,
-                    fields_to_extract=[current_field] if current_field else None
+                    fields_to_extract=[progress.current_field] if progress.current_field else None
                 )
                 
                 if extracted_info:
-                    logger.info(f"✨ Extracted: {', '.join(extracted_info.keys())}")
+                    logger.info(f"✨ Extracted information: {extracted_info}")
                     
-                    # Update fields if information was extracted
+                    # Update onboarding field
                     for field_name, value in extracted_info.items():
                         # Check if onboarding is complete
-                        is_complete = unified_context.onboarding_progress.completion_status.get("all_fields_gathered", False)
+                        is_complete = self.db.is_onboarding_complete(db_user.id)
+                        
+                        # Get field configuration
+                        field_config = ONBOARDING_FIELDS.get(field_name, {})
                         
                         # Only allow updates if:
                         # 1. Onboarding is not complete, or
                         # 2. Field is an array field (can have multiple values)
-                        field_config = self.context_builder.get_field_config(field_name)
-                        if not is_complete or (field_config and field_config.get("is_array", False)):
-                            # Use database client to update the field
+                        if not is_complete or field_config.get("is_array", False):
                             if self.db.update_onboarding_field(
-                                session_id=session.id,
+                                user_id=db_user.id,
                                 field_name=field_name,
-                                field_value=value,
-                                source="user",
-                                confidence_score=0.9  # High confidence for direct statements
+                                answer=value
                             ):
-                                logger.info(f"💾 Updated {field_name}")
-                
-                    # If we successfully updated the current field, move to the next field
-                    if current_field and current_field in extracted_info:
-                        next_field = self.context_builder.get_next_field(unified_context)
-                        if next_field:
-                            logger.info(f"⏭️ Next field: {next_field}")
-                            self.db.update_session_metadata(
-                                session_id=session.id,
-                                metadata={"current_field": next_field}
-                            )
-                            next_question = self.db.get_next_onboarding_prompt(session.id)
-                            logger.info(f"❓ Next question: {next_question}")
-                        else:
-                            logger.info("🎉 Onboarding complete!")
-                            # Update metadata to indicate completion but keep session active
-                            self.db.update_session_metadata(
-                                session_id=session.id,
-                                metadata={
-                                    "current_field": None,
-                                    "completion_status": {
-                                        "all_fields_gathered": True,
-                                        "completion_message_sent": False
-                                    }
-                                }
-                            )
-                            # Add a completion message to the context
-                            completion_message = (
-                                "Great! I've gathered all the required information for your onboarding. "
-                                "Feel free to continue chatting with me - I'm always happy to learn more about you "
-                                "and help with any questions you might have!"
-                            )
-                            self.db.add_message(
-                                session_id=session.id,
-                                sender="bot",
-                                content=completion_message
-                            )
-                            await update.message.reply_text(completion_message)
-                            return  # Return early to avoid duplicate messages
-            else:
-                logger.info("⏭️ Skipping extraction (bot message)")
+                                logger.info(f"✅ Updated onboarding field: {field_name}")
+                                
+                                # If we successfully updated the current field, move to the next field
+                                if progress.current_field == field_name:
+                                    # Get next field from sequence
+                                    next_field = self.context_builder.get_next_field(progress)
+                                    if next_field:
+                                        logger.info(f"⏭️ Moving to next field: {next_field}")
+                                        self.db.update_onboarding_progress(
+                                            user_id=db_user.id,
+                                            current_field=next_field,
+                                            field_type="string",
+                                            progress_index=progress.progress_index + 1
+                                        )
+                                    else:
+                                        logger.info("🎉 Onboarding complete!")
+                                        # Update progress to indicate completion
+                                        self.db.update_onboarding_progress(
+                                            user_id=db_user.id,
+                                            current_field=None,
+                                            field_type=None,
+                                            progress_index=progress.progress_index + 1
+                                        )
+                                        completion_message = (
+                                            "Great! I've gathered all the required information for your onboarding. "
+                                            "Feel free to continue chatting with me - I'm always happy to learn more about you "
+                                            "and help with any questions you might have!"
+                                        )
+                                        self.db.add_message(
+                                            session_id=session.id,
+                                            sender="bot",
+                                            content=completion_message
+                                        )
+                                        await update.message.reply_text(completion_message)
+                                        return
             
             # Get context analysis
             logger.info("🔍 Checking context reference...")
@@ -192,6 +222,7 @@ class TelegramHandlers:
                     context=unified_context
                 )
             )
+            
             if is_asking_about_context:
                 logger.info(f"📚 Referenced fields: {', '.join(referenced_fields)}")
             
@@ -222,151 +253,49 @@ class TelegramHandlers:
                         else:
                             logger.info("🤖 No sufficiently relevant results found, querying Grok...")
                             try:
-                                # Convert context to serializable format
-                                serializable_context = {
-                                    "conversation_id": context_dict["conversation_id"],
-                                    "state": context_dict["state"].value if hasattr(context_dict["state"], "value") else str(context_dict["state"]),
-                                    "created_at": context_dict["created_at"].isoformat() if hasattr(context_dict["created_at"], "isoformat") else str(context_dict["created_at"]),
-                                    "updated_at": context_dict["updated_at"].isoformat() if hasattr(context_dict["updated_at"], "isoformat") else str(context_dict["updated_at"]),
-                                    "user": context_dict["user"],
-                                    "onboarding_progress": context_dict["onboarding_progress"],
-                                    "recent_messages": [
-                                        {
-                                            "message_id": msg["message_id"],
-                                            "sender": msg["sender"],
-                                            "content": msg["content"],
-                                            "timestamp": msg["timestamp"].isoformat() if hasattr(msg["timestamp"], "isoformat") else str(msg["timestamp"]),
-                                            "order_index": msg["order_index"]
-                                        }
-                                        for msg in context_dict["recent_messages"]
-                                    ]
-                                }
-                                
                                 # Query Grok
-                                grok_response = await self.db.knowledge_base.grok_client.query(
+                                grok_response = await self.vector_store.query_grok(
                                     query=combined_message,
-                                    context=serializable_context,
-                                    temperature=0.7,
-                                    max_tokens=1000
+                                    context=unified_context.to_dict()
                                 )
                                 
-                                if grok_response and grok_response.get("text"):
-                                    logger.info("✨ Received Grok response, storing in knowledge base")
-                                    
-                                    # Store Grok response in knowledge base for future use
-                                    doc_id = await self.vector_store.upsert_grok_response(
-                                        query=combined_message,
-                                        response=grok_response,
-                                        metadata={"context": serializable_context}
+                                if grok_response:
+                                    logger.info("✨ Got response from Grok")
+                                    # Add Grok response to context
+                                    await self.context_builder.add_grok_response(
+                                        unified_context,
+                                        grok_response
                                     )
-                                    
-                                    if doc_id:
-                                        logger.info(f"✅ Successfully stored Grok response with ID: {doc_id}")
-                                        # Add Grok response to current context
-                                        await self.context_builder.add_grok_response(unified_context, {
-                                            "id": doc_id,
-                                            "text": grok_response["text"],
-                                            "metadata": {
-                                                "source": "grok_api",
-                                                "query": combined_message,
-                                                "timestamp": datetime.now().isoformat(),
-                                                "context": serializable_context
-                                            }
-                                        })
-                                    else:
-                                        logger.error("❌ Failed to store Grok response in knowledge base")
                                 else:
-                                    logger.error("❌ Received empty or invalid response from Grok")
+                                    logger.warning("⚠️ No response from Grok")
                             except Exception as e:
-                                logger.error(f"❌ Error querying or storing Grok response: {str(e)}")
+                                logger.error(f"❌ Error querying Grok: {str(e)}")
                     else:
-                        logger.info("⚠️ No results found in knowledge base, proceeding with Grok query...")
-                        # Call Grok directly since no results were found
-                        try:
-                            # Convert context to serializable format
-                            serializable_context = {
-                                "conversation_id": context_dict["conversation_id"],
-                                "state": context_dict["state"].value if hasattr(context_dict["state"], "value") else str(context_dict["state"]),
-                                "created_at": context_dict["created_at"].isoformat() if hasattr(context_dict["created_at"], "isoformat") else str(context_dict["created_at"]),
-                                "updated_at": context_dict["updated_at"].isoformat() if hasattr(context_dict["updated_at"], "isoformat") else str(context_dict["updated_at"]),
-                                "user": context_dict["user"],
-                                "onboarding_progress": context_dict["onboarding_progress"],
-                                "recent_messages": [
-                                    {
-                                        "message_id": msg["message_id"],
-                                        "sender": msg["sender"],
-                                        "content": msg["content"],
-                                        "timestamp": msg["timestamp"].isoformat() if hasattr(msg["timestamp"], "isoformat") else str(msg["timestamp"]),
-                                        "order_index": msg["order_index"]
-                                    }
-                                    for msg in context_dict["recent_messages"]
-                                ]
-                            }
-                            
-                            # Query Grok
-                            grok_response = await self.db.knowledge_base.grok_client.query(
-                                query=combined_message,
-                                context=serializable_context,
-                                temperature=0.7,
-                                max_tokens=1000
-                            )
-                            
-                            if grok_response and grok_response.get("text"):
-                                logger.info("✨ Received Grok response, storing in knowledge base")
-                                
-                                # Store Grok response in knowledge base for future use
-                                doc_id = await self.vector_store.upsert_grok_response(
-                                    query=combined_message,
-                                    response=grok_response,
-                                    metadata={"context": serializable_context}
-                                )
-                                
-                                if doc_id:
-                                    logger.info(f"✅ Successfully stored Grok response with ID: {doc_id}")
-                                    # Add Grok response to current context
-                                    await self.context_builder.add_grok_response(unified_context, {
-                                        "id": doc_id,
-                                        "text": grok_response["text"],
-                                        "metadata": {
-                                            "source": "grok_api",
-                                            "query": combined_message,
-                                            "timestamp": datetime.now().isoformat(),
-                                            "context": serializable_context
-                                        }
-                                    })
-                                else:
-                                    logger.error("❌ Failed to store Grok response in knowledge base")
-                            else:
-                                logger.error("❌ Received empty or invalid response from Grok")
-                        except Exception as e:
-                            logger.error(f"❌ Error querying or storing Grok response: {str(e)}")
+                        logger.info("⏭️ Skipping knowledge retrieval - not needed for this message")
                 except Exception as e:
-                    logger.error(f"❌ Error in knowledge retrieval process: {str(e)}")
-            else:
-                logger.info("⏭️ Skipping knowledge retrieval - not needed for this message")
+                    logger.error(f"❌ Error querying knowledge base: {str(e)}")
             
-            # Generate conversational response
+            # Generate response
             logger.info("💭 Generating response...")
             bot_response = await self.openai_client.process_message(
-                combined_message,
-                context=unified_context
+                message=combined_message,
+                context=unified_context,
+                should_remind_onboarding=not progress or not progress.is_complete
             )
             
-            # Store bot's response
+            # Store bot response
             self.db.add_message(
                 session_id=session.id,
                 sender="bot",
                 content=bot_response
             )
+            logger.info(f"✅ Stored bot response in session {session.id}")
             
-            # Send the response back to the user
+            # Send response
             await update.message.reply_text(bot_response)
             
-            # Update user's last active time
-            self.db.update_user_last_active(db_user.telegram_id)
-            
         except Exception as e:
-            logger.error(f"❌ Error: {str(e)}")
+            logger.error(f"❌ Error processing messages: {str(e)}")
             await update.message.reply_text(
                 "I apologize, but I encountered an error processing your message. Please try again."
             )
@@ -389,7 +318,7 @@ class TelegramHandlers:
         except asyncio.CancelledError:
             pass
         except Exception as e:
-            logger.error(f"Error showing typing indicator: {str(e)}")
+            logger.error(f"❌ Error showing typing indicator: {str(e)}")
 
     async def wait_for_typing_complete(self, update: Update, context: ContextTypes.DEFAULT_TYPE, user_id: str) -> bool:
         """Wait for user to stop typing before processing messages."""
@@ -422,10 +351,9 @@ class TelegramHandlers:
                 
         except asyncio.CancelledError:
             logger.info("❌ Waiting cancelled - preserving message queue")
-            # Don't clear the message queue on cancellation
-            return False  # Return False to prevent processing when cancelled
+            return False
         except Exception as e:
-            logger.error(f"Error waiting for typing to complete: {str(e)}")
+            logger.error(f"❌ Error waiting for typing to complete: {str(e)}")
             return False
 
     async def handle_message(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -484,9 +412,8 @@ class TelegramHandlers:
                         await self.process_messages(user_id, messages, update, context)
                 except asyncio.CancelledError:
                     logger.info(f"Processing cancelled for user {user_id}")
-                    # Don't clear the message queue on cancellation
                 except Exception as e:
-                    logger.error(f"Error in delayed processing for user {user_id}: {str(e)}")
+                    logger.error(f"❌ Error in delayed processing for user {user_id}: {str(e)}")
                 finally:
                     # Cancel typing indicator
                     if user_id in self.typing_tasks:

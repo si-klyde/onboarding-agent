@@ -92,7 +92,40 @@ class OpenAIClient:
             context_prompt = SYSTEM_PROMPTS["process_message"] + "\n\n"
             
             # Add formatted context
-            context_prompt += context.build_prompt_context()
+            if context:
+                prompt_parts = []
+                
+                # Add conversation history
+                if context.recent_messages:
+                    prompt_parts.extend([
+                        "Previous conversation:",
+                        *context.formatted_history,
+                        ""
+                    ])
+                
+                # Add onboarding progress
+                if context.onboarding_progress:
+                    prompt_parts.append("Information gathered so far:")
+                    for field_name, field_value in context.onboarding_progress.fields.items():
+                        if field_value.is_complete:
+                            value = field_value.value
+                            if field_value.is_array:
+                                value = ", ".join(value)
+                            prompt_parts.append(f"- {field_name}: {value}")
+                    
+                    # Add missing fields
+                    missing_fields = context.onboarding_progress.missing_fields
+                    if missing_fields:
+                        prompt_parts.extend([
+                            "",
+                            "Priority fields to gather (but don't list to user):"
+                        ])
+                        for field in missing_fields:
+                            field_config = get_field(field)
+                            if field_config:
+                                prompt_parts.append(f"- {field}: {field_config['question']}")
+                
+                context_prompt += "\n".join(prompt_parts)
             
             # Generate response
             response = self.client.chat.completions.create(
