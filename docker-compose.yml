@@ -1,0 +1,37 @@
+# docker-compose.yml
+
+services:
+  db:
+    image: postgres:15 # Use a specific PostgreSQL version
+    container_name: growgami_postgres
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-growgami_onboarding} # Use env var from .env, with default
+      POSTGRES_USER: ${POSTGRES_USER:-growgami}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-1052} # WARNING: Use secrets in production!
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    ports:
+      - "5433:5432" # Expose DB on host port 5433 (optional, for external access)
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER:-growgami} -d $${POSTGRES_DB:-growgami_onboarding}"] # Escaped $ for shell
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    restart: unless-stopped
+
+  app:
+    container_name: growgami_bot_app
+    build: . # Build the image from the Dockerfile in the current directory
+    env_file:
+      - .env # Load environment variables from .env file at runtime
+    depends_on:
+      db:
+        condition: service_healthy # Wait for DB healthcheck to pass
+    restart: unless-stopped
+    # Optional: Mount code for development (comment out for production builds)
+    # volumes:
+    #   - ./src:/app/src
+
+volumes:
+  postgres_data:
+    driver: local 

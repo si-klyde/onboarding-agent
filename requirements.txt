@@ -1,4 +1,4 @@
-python-telegram-bot==20.7
+python-telegram-bot[job-queue]==20.7
 python-dotenv==1.0.0
 openai==1.12.0
 httpx~=0.25.2  # Required by python-telegram-bot 20.7 
@@ -19,3 +19,9 @@ PyYAML==6.0.1  # For YAML file support
 
 # Text Processing
 nltk==3.8.1  # For text processing, stemming, and lemmatization 
+
+# HTTP Client (for Grok)
+aiohttp==3.9.3
+
+# Async file handling (for voice message downloads)
+aiofiles==23.2.1 

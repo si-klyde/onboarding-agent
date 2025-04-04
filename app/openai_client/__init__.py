@@ -1,3 +1,0 @@
-"""
-OpenAI client and utilities
-""" 

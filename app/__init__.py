@@ -1,3 +1,0 @@
-"""
-Growgami Onboarding Agent
-""" 

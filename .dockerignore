@@ -1,0 +1,34 @@
+# .dockerignore
+
+# Git files
+.git
+.gitignore
+
+# Docker files
+Dockerfile
+docker-compose.yml
+.dockerignore
+
+# Python virtual environment
+venv
+.venv
+
+# Python cache files
+__pycache__
+*.pyc
+*.pyo
+*.pyd
+
+# IDE configuration files
+.vscode
+.idea
+
+# OS generated files
+*.DS_Store
+Thumbs.db
+
+# Environment file (should be loaded at runtime, not built into image)
+.env
+
+# Local data (e.g., DB data if mounted locally)
+# postgres_data/ 
