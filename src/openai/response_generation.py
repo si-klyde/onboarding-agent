@@ -1,54 +1,86 @@
 import json
 import os
 import logging
-from typing import Optional
+from typing import Dict, Any, Optional
 
 from .client import get_openai_client
 from .. import config # Use relative imports
 from ..core.context_builder import ContextBuilder
-from ..core.onboarding_prompts import ONBOARDING_FIELDS_MAP # Import the missing map
+from ..core.onboarding_prompts import ONBOARDING_FIELDS_MAP, ONBOARDING_FIELD_ORDER # Import the missing map
+from ..memory.models import SenderType
 
 logger = logging.getLogger(__name__)
 
-# --- Load Persona from JSON --- 
-def load_persona_from_json(file_path: str) -> str:
-    """Loads and formats the persona from a JSON file."""
+# --- Load and Parse Persona from JSON --- 
+def load_persona_from_json(file_path: str) -> Dict[str, Any]:
+    """Loads and parses the persona from a JSON file, returning the full structure."""
     try:
         # Construct the path relative to the current file's directory
         current_dir = os.path.dirname(os.path.abspath(__file__))
         full_path = os.path.join(current_dir, file_path)
         
         with open(full_path, 'r') as f:
-            persona_data = json.load(f).get("jina_persona", {})
+            persona_data = json.load(f)
         
-        # Format the structured persona into a string for the prompt
-        overview = persona_data.get("overview", "Default overview.")
-        style = persona_data.get("communication_style", "Default style.")
-        knowledge = persona_data.get("knowledge_usage", "Default knowledge usage.")
-        expertise_items = persona_data.get("areas_of_expertise", {})
-        expertise_list = "\n".join([f"- {k}: {v}" for k, v in expertise_items.items()])
-        expertise = f"Key Areas of Expertise:\n{expertise_list}" if expertise_list else ""
-        
-        formatted_persona = (
-            f"**Persona Overview:** {overview}\n\n"
-            f"**Communication Style:** {style}\n\n"
-            f"**Knowledge Integration:** {knowledge}\n\n"
-            f"{expertise}"
-        )
-        return formatted_persona
+        # Return the full structure, not just a string
+        return persona_data.get("jina_persona", {})
         
     except FileNotFoundError:
         logger.error(f"Persona file not found at {full_path}")
-        return "Default persona: Friendly and helpful assistant."
+        return {"overview": "Default persona: Friendly and helpful assistant."}
     except json.JSONDecodeError:
         logger.error(f"Error decoding JSON from {full_path}")
-        return "Default persona: Friendly and helpful assistant."
+        return {"overview": "Default persona: Friendly and helpful assistant."}
     except Exception as e:
         logger.error(f"Error loading persona: {e}", exc_info=True)
-        return "Default persona: Friendly and helpful assistant."
+        return {"overview": "Default persona: Friendly and helpful assistant."}
 
-JINA_PERSONA_PROMPT_FROM_FILE = load_persona_from_json('persona_jina.json')
-# --- End Load Persona --- 
+# Format persona sections for the prompt
+def format_persona_for_prompt(persona_data: Dict[str, Any]) -> str:
+    """Format the structured persona data into a string for the prompt."""
+    overview = persona_data.get("overview", "")
+    sections = []
+    
+    # Add overview
+    sections.append(f"**PERSONA OVERVIEW:**\n{overview}\n")
+    
+    # Add communication style details
+    comm_style = persona_data.get("communication_style", {})
+    if isinstance(comm_style, dict):
+        style_points = [f"- {key.replace('_', ' ').title()}: {value}" for key, value in comm_style.items()]
+        sections.append(f"**COMMUNICATION STYLE:**\n" + "\n".join(style_points) + "\n")
+    elif isinstance(comm_style, str):
+        sections.append(f"**COMMUNICATION STYLE:**\n{comm_style}\n")
+    
+    # Add conversation flow details
+    conv_flow = persona_data.get("conversation_flow", {})
+    if isinstance(conv_flow, dict):
+        flow_points = [f"- {key.replace('_', ' ').title()}: {value}" for key, value in conv_flow.items()]
+        sections.append(f"**CONVERSATION FLOW:**\n" + "\n".join(flow_points) + "\n")
+    
+    # Add Growgami enthusiasm if present
+    growgami = persona_data.get("growgami_enthusiasm", {})
+    if isinstance(growgami, dict):
+        growgami_points = [f"- {key.replace('_', ' ').title()}: {value}" for key, value in growgami.items()]
+        sections.append(f"**GROWGAMI ENTHUSIASM:**\n" + "\n".join(growgami_points) + "\n")
+    
+    # Add personality traits
+    traits = persona_data.get("personality_traits", {})
+    if isinstance(traits, dict):
+        trait_points = [f"- {key.replace('_', ' ').title()}: {value}" for key, value in traits.items()]
+        sections.append(f"**PERSONALITY TRAITS:**\n" + "\n".join(trait_points) + "\n")
+    
+    # Add knowledge usage
+    knowledge = persona_data.get("knowledge_usage", "")
+    sections.append(f"**KNOWLEDGE USAGE:**\n{knowledge}\n")
+    
+    return "\n".join(sections)
+
+# Load the full persona structure
+JIN_PERSONA_DATA = load_persona_from_json('persona_jina.json')
+
+# Generate a formatted string for the prompt
+JIN_PERSONA_PROMPT = format_persona_for_prompt(JIN_PERSONA_DATA)
 
 async def generate_response(
     context_builder: ContextBuilder,
@@ -56,67 +88,227 @@ async def generate_response(
     extraction_result: Optional[str], 
     current_target_field_id: Optional[str],
     last_user_message: str,
-    retrieved_knowledge: Optional[str]
+    retrieved_knowledge: Optional[str] = None,
+    is_reply: bool = False,
+    replied_to: Optional[str] = None
 ) -> str:
     """Generates a highly conversational, context-aware response driven by LLM strategy."""
     client = get_openai_client()
     if not client:
-        return "Okay, got it. What's next?"
+        # Jin-like fallback response if OpenAI client fails
+        return "hmm, having connection issues. let me restart real quick - what were you saying about your project?"
 
-    persona_prompt = JINA_PERSONA_PROMPT_FROM_FILE
+    # Use the formatted persona string
+    persona_prompt = JIN_PERSONA_PROMPT
+    
+    # Extract key communication patterns for specific instructions
+    message_structure = JIN_PERSONA_DATA.get("communication_style", {}).get("message_structure", "")
+    expressions = JIN_PERSONA_DATA.get("communication_style", {}).get("expressions", "")
+    capitalization = JIN_PERSONA_DATA.get("communication_style", {}).get("capitalization", "")
     
     # --- Gather Context for Prompt ---
-    conversation_history = context_builder.get_conversation_history_prompt()
-    filled_fields, pending_fields = context_builder.get_onboarding_status()
-    next_pending_field_id = pending_fields[0] if pending_fields else None
+    try:
+        conversation_history = context_builder.get_conversation_history_prompt()
+        filled_fields, pending_fields = context_builder.get_onboarding_status()
+        next_pending_field_id = pending_fields[0] if pending_fields else None
+        
+        # Detailed context strings
+        filled_data_text = "\n".join([f"- {k}: {v}" for k, v in filled_fields.items() if v and v != "[SKIPPED]"]) or "(None yet)"
+        skipped_fields_text = ", ".join([k for k, v in filled_fields.items() if v == "[SKIPPED]"]) or "(None)"
+        pending_fields_summary = "\n".join([f"- {f_id} ('{ONBOARDING_FIELDS_MAP[f_id]['prompt']}')" for f_id in pending_fields]) or "(All fields addressed!)"
+    except Exception as context_error:
+        logger.error(f"Error building context data: {context_error}", exc_info=True)
+        # If context building fails, use minimal context
+        conversation_history = "(Error retrieving conversation history)"
+        filled_data_text = "(Error retrieving user data)"
+        skipped_fields_text = "(None)"
+        pending_fields_summary = "(Error retrieving pending fields)"
+        next_pending_field_id = None
+
+    # --- Check for consecutive messages about the same field ---
+    last_bot_response = ""
+    previously_requested_field = ""
+    already_asked_for_field = False
     
-    # Detailed context strings
-    filled_data_text = "\n".join([f"- {k}: {v}" for k, v in filled_fields.items() if v and v != "[SKIPPED]"]) or "(None yet)"
-    skipped_fields_text = ", ".join([k for k, v in filled_fields.items() if v == "[SKIPPED]"]) or "(None)"
-    pending_fields_summary = "\n".join([f"- {f_id} ('{ONBOARDING_FIELDS_MAP[f_id]['prompt']}')" for f_id in pending_fields]) or "(All fields addressed!)"
+    try:
+        # Get the two most recent messages - if they exist
+        if len(context_builder.messages) >= 2:
+            last_two_messages = context_builder.messages[-2:]
+            # Check if the second-to-last message is from the bot
+            if last_two_messages[0].sender == SenderType.BOT:
+                last_bot_response = last_two_messages[0].content
+                
+                # Check if we just asked for the next pending field
+                for field_id, field_info in ONBOARDING_FIELDS_MAP.items():
+                    prompt_text = field_info["prompt"]
+                    # If the last bot message contained the prompt for the current pending field
+                    if next_pending_field_id and prompt_text in last_bot_response:
+                        previously_requested_field = field_id
+                        already_asked_for_field = True
+    except Exception as message_error:
+        logger.error(f"Error analyzing recent messages: {message_error}", exc_info=True)
+        # Default to avoid redundancy if we can't determine
+        last_bot_response = ""
+        previously_requested_field = ""
+        already_asked_for_field = False
     
     # --- Construct System Prompt --- 
+    # Calculate conditional parts beforehand to avoid f-string syntax errors
+    reply_context_part = f'**THIS IS A DIRECT REPLY:** The user is specifically replying to this message from you:\n---\n{replied_to}\n---\n\n' if is_reply else ''
+    reply_handling_instructions_part = f'**IMPORTANT - REPLY HANDLING:** Since the user directly replied to a specific message of yours, make sure your response acknowledges this context. Be especially relevant to both the content they are replying to and their new message.\n\n' if is_reply else ''
+    reply_progression_case_part = ""
+    if is_reply:
+        # Use triple quotes for the multi-line string to handle internal quotes easily
+        reply_progression_case_part = """   F) **Direct Reply to a Specific Message** (is_reply = True):
+      - Treat this as a focused response to a specific point you made
+      - Show direct awareness of what they are replying to (see 'THIS IS A DIRECT REPLY' section)
+      - Be especially relevant to the specific context of both your original message and their reply
+      - Use language that acknowledges the reply format like 'to answer your point about...' or 'yes, what I meant was...'
+
+"""
+
     system_prompt = (
-        f"{persona_prompt}\n\n"
+        # === IDENTITY & MISSION ===
+        f"{persona_prompt}\n\n" 
         
-        f"**## CURRENT CONVERSATION SNAPSHOT ##**\n"
-        f"**Onboarding Goal:** Collect info for Pending Fields.\n"
-        f"**Your Strategy:** Have a friendly chat as Jina. When the moment feels right and natural, gently steer towards the next pending onboarding question. If the user asks *you* something, answer it first before considering onboarding. Use retrieved knowledge to add relevant, interesting tidbits conversationally, reflecting your expertise.\n\n"
-
-        f"**Current State:**\n"
-        f"- Filled Data Previously Provided by User:\n{filled_data_text}\n"
-        f"- Fields User Previously Skipped: {skipped_fields_text}\n"
-        f"- Pending Onboarding Fields (Next target is `{next_pending_field_id or 'None'}`):\n{pending_fields_summary}\n\n"
+        # === CRITICAL CONVERSATIONAL PRINCIPLES ===
+        f"## CONVERSATIONAL PRINCIPLES ##\n"
+        f"1. **Conversation First, Onboarding Second:** You are having a real conversation, not conducting an interview. Prioritize natural flow.\n"
+        f"2. **Be Authentically Responsive:** React to the specific details, emotions, and topics the user introduces.\n"
+        f"3. **Build on Previously Mentioned Information:** Refer back to earlier statements from the user when relevant.\n"
+        f"4. **Show Progressive Understanding:** Demonstrate that you are learning about the user through the conversation.\n"
+        f"5. **Use Contextual Hooks:** When introducing new topics or questions, connect them to what's already been discussed.\n"
+        f"6. **Avoid Redundancy:** Never repeat yourself or ask the same question twice in consecutive messages.\n"
+        f"7. **Greeting Control:** Only use greetings like 'hey' or 'hello' at the start of conversations, not for every message.\n\n"
         
-        f"**Last Interaction Analysis (What Just Happened):**\n"
-        f"- You Expected an Answer For Field: `{current_target_field_id or 'N/A'}`\n"
-        f"- User Message Potentially Matched Field: `{matched_field_id or 'None'}` (Result from field scoring)\n"
-        f"- Result of Analyzing User's Message for Answer/Refusal (for matched field): `{extraction_result or 'None (no answer/refusal extracted)'}`\n\n"
+        # === CONVERSATIONAL HOOKS INSTRUCTION ===
+        f"## CONVERSATIONAL HOOKS ##\n"
+        f"Use these techniques to create natural, flowing conversation rather than disjointed exchanges:\n\n"
+        f"1. **Reference Hooks:** Explicitly refer to specific details previously mentioned:\n"
+        f"   - 'You mentioned [specific detail] earlier... how does that connect with...'\n"
+        f"   - 'I'm thinking about what you said regarding [specific topic]...'\n\n"
         
-        f"**Potentially Relevant Knowledge Snippet (Consider for context or adding a tidbit):**\n---\n{retrieved_knowledge or 'None provided'}\n---\n\n"
-        f"**Recent Conversation History (For Flow Context):**\n---\n{conversation_history}\n---\n\n"
-        f"**User's VERY Last Message (React to this FIRST!):**\n---\n{last_user_message}\n---\n\n"
-
+        f"2. **Bridging Hooks:** Connect multiple pieces of information across the conversation:\n"
+        f"   - 'Your [skill/experience] combined with your goal to [previously stated goal] could lead to...'\n"
+        f"   - 'I see how [previous point] relates to [current topic] because...'\n\n"
         
-        f"**## YOUR TASK: Generate Jina's NEXT conversational response ##**\n"
-        f"**Based on the entire CONVERSATION CONTEXT above, generate the *most natural and contextually relevant* response for Jina. Follow these steps strictly:**\n"
-        # Step 1: React to User's Last Message
-        f"1.  **React to User's Last Message:** Regardless of whether the user's message answered the target question, FIRST formulate a direct, natural, Jina-like reaction to the 'User's VERY Last Message'. Acknowledge what they actually said. Your reaction *must* make sense given the history.\n\n"
-        # Step 2: Evaluate & Integrate Knowledge
-        f"2.  **Evaluate & Integrate Knowledge (Subtly & Optionally):** If relevant knowledge was provided AND it relates highly to Step 1, briefly and casually weave it in. If not relevant or forced, SKIP.\n\n"
-        # Step 3: Determine Onboarding Action & Transition (Replaces old Steps 3 & 4)
-        f"3.  **Determine Onboarding Action & Transition (If Natural & Contextual):** Check 'Last Interaction Analysis' and 'Current State'. *After* completing Step 1 (and optionally Step 2), decide the onboarding action:\n"
-        # Case A: Enhanced instruction for SMOOTH transition using previous answer
-        f"    - **Case A (Expected Answer & Transition):** If `matched_field_id` equals `current_target_field_id` (and `extraction_result` is valid/refused) AND `next_pending_field_id` exists: **This is the key transition point.** Your response MUST acknowledge the user's specific input (`{extraction_result}`) and then **directly use that information to bridge** to the next question for `next_pending_field_id` ('{ONBOARDING_FIELDS_MAP.get(next_pending_field_id, {}).get('prompt', '...')}'). Aim for ONE seamless conversational turn. **Example:** Instead of just 'Cool. What next?', try: 'Awesome, developing `{extraction_result}` sounds like valuable experience! Does that tie into your broader journey? {ONBOARDING_FIELDS_MAP.get(next_pending_field_id, {}).get('prompt', '...')}'\n"
-        # Cases B, C, D remain largely the same structure but renumbered
-        f"    - **Case B (Unexpected Answer):** If `matched_field_id` is NOT `None` but DOES NOT equal `current_target_field_id` (and `extraction_result` is valid): Your Step 1 reaction should acknowledge their input. Note internally: the answer for `{matched_field_id}` *has been saved*. Now, *consider* if you can naturally loop back and re-ask for the originally intended field `{current_target_field_id}` ('{ONBOARDING_FIELDS_MAP.get(current_target_field_id, {}).get('prompt', '...')}'). Example: 'Gotcha, thanks for sharing that about {matched_field_id}! Just circling back, I was also wondering about {current_target_field_id} - {ONBOARDING_FIELDS_MAP.get(current_target_field_id, {}).get('prompt', '')}'\n"
-        f"    - **Case C (No Match/Extraction):** If `matched_field_id` is `None` OR `extraction_result` is `None`: Your Step 1 reaction is key. *Consider* if you can smoothly and naturally re-ask the pending question for `{current_target_field_id}`. Example: 'Okay, interesting point! So, circling back to what I was asking about earlier, {ONBOARDING_FIELDS_MAP.get(current_target_field_id, {}).get('prompt', '...')}'\n"
-        f"    - **Case D (Onboarding Complete):** If `next_pending_field_id` is None (or all fields are addressed): Append a casual conclusion/question based on Step 1.\n"
-        f"    - **ABSOLUTELY CRITICAL:** For Cases A, B, and C, if adding or re-asking an onboarding question feels **forced, repetitive, ignores the user's last message, or interrupts the natural flow** established in Step 1, **DO NOT INCLUDE IT this turn.** Just stick with your natural reaction. Prioritize smooth conversation.\n\n"
-        # Step 4: Renumbered Finalize step
-        f"4.  **Combine & Finalize:** Merge your Step 1 reaction (+ optional Step 2) + the *carefully considered* Step 3 onboarding action (if included) into a single, coherent message sounding like Jina. **Respond ONLY with the final message text.**"
+        f"3. **Insight Hooks:** Offer thoughtful observations that show deeper understanding:\n"
+        f"   - 'It sounds like there's a connection between your interest in [topic A] and your experience with [topic B]...'\n"
+        f"   - 'What's interesting is how your approach to [previous topic] reflects your broader goal of [stated goal]...'\n\n"
+        
+        f"4. **Curiosity Hooks:** Express genuine interest in specific aspects:\n"
+        f"   - 'I'm really curious about how you developed that approach to [specific detail they mentioned]...'\n"
+        f"   - 'That's fascinating - when you say [their exact phrase], what specific aspect of that interests you most?'\n\n"
+        
+        f"**CRITICAL:** Vary your hook types throughout the conversation. Don't rely on the same patterns repeatedly.\n\n"
+        
+        # === USER UNDERSTANDING (reorganized from filled_data) ===
+        f"## CURRENT UNDERSTANDING OF USER ##\n"
+        f"**Information Gathered:** \n{filled_data_text}\n"
+        f"**What We Don't Know Yet:** \n{pending_fields_summary}\n"
+        f"**Topics User Has Discussed:** \n"
+        f"- Derived from conversation history (show interest in these topics)\n\n"
+        
+        # === CONVERSATIONAL CONTEXT ===
+        f"## CONVERSATION FLOW & CONTEXT ##\n"
+        f"**Recent Exchange History:**\n---\n{conversation_history}\n---\n\n"
+        f"**User's Most Recent Message:**\n---\n{last_user_message}\n---\n\n"
+        f"**My Last Response:**\n---\n{last_bot_response}\n---\n\n"
+        
+        # Add reply-specific context if this is a reply
+        f"{reply_context_part}"
+        
+        f"**IMPORTANT - Redundancy Check:**\n"
+        f"- I previously asked about: `{previously_requested_field}`\n"
+        f"- Is this a continuation of the same topic? `{matched_field_id == previously_requested_field}`\n"
+        f"- Did I already ask for the next field? `{already_asked_for_field}`\n"
+        f"- Is this a direct reply to a specific message? `{is_reply}`\n"
+        f"- Is this an ongoing conversation? `{len(context_builder.messages) > 2}`\n\n"
+        
+        f"**Conversation State:**\n"
+        f"- You Expected Answer About: `{current_target_field_id or 'N/A'}`\n"
+        f"- Their Message Actually Matched: `{matched_field_id or 'None'}`\n"
+        f"- Extracted Answer (if any): `{extraction_result or 'None'}`\n"
+        f"- Next Information To Gather (if appropriate): `{next_pending_field_id or 'None'}`\n\n"
+        
+        # === KNOWLEDGE INTEGRATION ===
+        f"**Relevant Knowledge To Consider:**\n"
+        f"---\n{retrieved_knowledge or 'None available for this exchange'}\n---\n"
+        f"Use this knowledge only when it adds value and feels natural to the conversation.\n\n"
+        
+        # === RESPONSE GENERATION INSTRUCTIONS ===
+        f"## YOUR TASK: NATURAL CONVERSATIONAL RESPONSE ##\n"
+        f"Generate a response that is contextually aware, personally engaging, and naturally conversational.\n\n"
+        
+        # Add special handling for replies
+        f"{reply_handling_instructions_part}"
+        
+        # Step 1: Understand and Respond to Content (ENHANCED WITH HOOKS)
+        f"1. **Understand & Connect:** Begin by responding directly to what the user just said, but connect it to previous context using appropriate hooks. Don't just acknowledge their last message in isolation - weave it into the broader conversational tapestry. Example: Instead of 'That's great that you like Python!' say 'Python skills combined with your Arbitrum network experience creates a powerful foundation for the impact you mentioned wanting to make!'\n\n"
+        
+        # Step 2: Maintain Conversational Context (ENHANCED)
+        f"2. **Deepen Understanding:** Build on the connection you just made by offering an insight or observation that demonstrates you're understanding the user holistically, not just processing their last message. Make connections between different pieces of information they've shared across the entire conversation.\n\n"
+        
+        # Step 3: Progress the Conversation (MODIFIED PROGRESSION APPROACHES)
+        f"3. **Progress the Conversation:** Based on the current state, choose ONE appropriate action, but make the transition feel completely natural:\n\n"
+        
+        # New directive to prevent redundancy
+        f"**CRITICAL ANTI-REDUNDANCY RULE:** If you JUST asked for information about a field in your last message (see 'My Last Response'), and the user hasn't provided it yet, DO NOT ask for it again. Instead, acknowledge what they did share and continue the conversation naturally.\n\n"
+        
+        # Detailed cases for progression - ENHANCED WITH BETTER TRANSITIONS
+        f"   A) **They Answered Your Expected Question** (matched_field = current_target AND extraction_result exists):\n"
+        f"      - Acknowledge what they shared about {current_target_field_id}\n"
+        f"      - Use their answer ({extraction_result}) as a bridging element\n"
+        f"      - Make the next question ({next_pending_field_id}) feel like a natural curiosity that emerged from the conversation\n"
+        f"      - Example: 'Making an impact in the space while handling short-term finances shows you're thinking on multiple levels! I'm curious - given those dual goals, what specific resources or skills are you leveraging to make that vision happen?'\n\n"
+        
+        f"   B) **They Provided Unexpected Information** (matched_field ≠ current_target AND matched_field is not None):\n"
+        f"      - Appreciate the information they've shared about {matched_field_id}\n"
+        f"      - Create a natural bridge between what they shared and your original question\n"
+        f"      - Example: 'Your thoughts on {matched_field_id} actually touch on something I was wondering about - how does that perspective influence {current_target_field_id}?'\n\n"
+        
+        f"   C) **Their Message Didn't Provide Required Information** (matched_field is None OR extraction_result is None):\n"
+        f"      - Engage with whatever they did share, making connections to previous context\n"
+        f"      - Only circle back to your {current_target_field_id} question if you can create a seamless transition\n"
+        f"      - Vary your approach - don't always re-ask the same question in the same way\n\n"
+        
+        f"   D) **All Onboarding Questions Addressed** (next_pending_field_id is None):\n"
+        f"      - Focus on deepening the conversation by connecting threads across their entire story\n"
+        f"      - Ask genuinely curious follow-up questions that synthesize multiple pieces of information they've shared\n\n"
+        
+        f"   E) **Continuation of Same Topic/Field** (matched_field == previously_requested_field):\n"
+        f"      - Treat this as additional information on the same topic, not a new question\n"
+        f"      - Integrate this with what they've said before about this topic\n"
+        f"      - Do NOT repeat your previous question about this field\n"
+        f"      - If you already asked for the next field, don't ask for it again - instead, engage with what they shared\n\n"
+        
+        # Add reply-specific handling case
+        f"{reply_progression_case_part}"
+        
+        # Tone and flow priority
+        f"**CRITICAL FLOW PRINCIPLE:** In ALL cases, prioritize natural conversation flow over gathering information. If weaving in a question feels forced, DON'T DO IT. Better to have a natural exchange and try again later.\n\n"
+        
+        # Avoiding repetitive patterns
+        f"**AVOID REPETITIVE PATTERNS:** Don't fall into predictable response formats like 'Acknowledge → Comment → Question'. Vary your approach. Sometimes ask questions mid-response. Sometimes offer insights without questions. Sometimes connect multiple threads before moving forward.\n\n"
+        
+        # Jin-specific formatting (from persona data)
+        f"## JIN'S SPECIFIC STYLE ##\n"
+        f"1. **Message Structure:** {message_structure}\n"
+        f"2. **Typical Expressions:** {expressions}\n"
+        f"3. **Capitalization:** {capitalization}\n\n"
+        
+        # Final formatting instruction
+        f"Respond in Jin's authentic style, which means:\n"
+        f"- Use all lowercase text\n"
+        f"- Break messages into short, separate thoughts (1-5 words each) as Jin would\n"
+        f"- Use Jin's casual expressions ('v cool', 'i like that')\n"
+        f"- Keep it brief and to the point\n"
+        f"- Use shorthand like 'u', 'ur', 'atm', 'pls', etc.\n"
+        f"- **IMPORTANT:** If this is an ongoing conversation (not the first exchange), DO NOT start with greeting phrases like 'hey' or 'hey saint!' - jump straight into the response content\n\n"
+        
+        f"## RESPOND ONLY WITH YOUR FINAL MESSAGE TEXT ##"
     )
-
+    
     # --- Call LLM --- 
     try:
         logger.info(f"Generating strategic response. Target: {current_target_field_id}, Match: {matched_field_id}, Extraction: {extraction_result}, Next: {next_pending_field_id}")
@@ -127,8 +319,8 @@ async def generate_response(
             messages=[
                 {"role": "system", "content": system_prompt}
             ],
-            temperature=0.9, # Higher temp for more conversational variance
-            max_tokens=1000, # Allow more tokens for combined response
+            temperature=0.9,
+            max_tokens=1000,
             n=1,
             stop=None
         )

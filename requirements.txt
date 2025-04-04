@@ -24,4 +24,9 @@ nltk==3.8.1  # For text processing, stemming, and lemmatization
 aiohttp==3.9.3
 
 # Async file handling (for voice message downloads)
-aiofiles==23.2.1 
+aiofiles==23.2.1
+
+# Google Sheets Integration
+google-api-python-client==2.117.0
+google-auth-httplib2==0.1.1
+google-auth-oauthlib==1.2.0 

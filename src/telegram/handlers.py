@@ -7,6 +7,7 @@ from typing import Optional
 from telegram.constants import ChatAction # Import ChatAction
 import io # For handling audio bytes in memory
 from ..openai.client import get_openai_client # Need OpenAI client here
+from .message_splitter import send_multipart_message # Import our new message splitter
 
 # Configure logging
 logging.basicConfig(
@@ -34,7 +35,8 @@ from ..openai.knowledge_query_decision import should_query_knowledge
 from ..openai.query_refinement import create_first_principle_query
 
 # --- Constants ---
-MESSAGE_BUFFER_DELAY = 8.0 # Seconds to wait for consecutive messages
+MESSAGE_BUFFER_DELAY = 8.0  # Increased from default to allow more time for consecutive messages
+PROCESSING_STATE_KEY = 'is_processing'  # Key for tracking processing state
 
 # --- Job Queue Callback ---
 async def _process_buffered_messages(context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -43,14 +45,25 @@ async def _process_buffered_messages(context: ContextTypes.DEFAULT_TYPE) -> None
     chat_id = job_data["chat_id"]
     user_id = job_data["user_id"]
     
+    # Check if new messages arrived during processing
+    if context.chat_data.get(PROCESSING_STATE_KEY, False):
+        logger.info(f"New messages arrived during processing for chat {chat_id}. Letting the buffer extend.")
+        return
+    
+    # Mark that we're now processing
+    context.chat_data[PROCESSING_STATE_KEY] = True
+    
     # Retrieve buffer and last user info safely
-    message_buffer = context.chat_data.pop('message_buffer', [])
-    telegram_user = context.chat_data.pop('last_user', None)
+    message_buffer = context.chat_data.get('message_buffer', [])
+    telegram_user = context.chat_data.get('last_user', None)
+    # Store the initial size of the buffer as an integer (not a reference)
+    initial_buffer_size = len(message_buffer)
     # Clear the job reference from chat_data
     context.chat_data.pop('processing_job_name', None)
 
     if not message_buffer or not telegram_user:
         logger.warning(f"Processing job ran for chat {chat_id} but found no buffer or user. Skipping.")
+        context.chat_data[PROCESSING_STATE_KEY] = False
         return
 
     combined_message = "\n".join(message_buffer)
@@ -59,7 +72,16 @@ async def _process_buffered_messages(context: ContextTypes.DEFAULT_TYPE) -> None
     session_id = None
     cb = None
     final_response_text = "Hmm, something went wrong processing that."
-    retrieved_knowledge: Optional[str] = None # Variable to hold RAG/Grok result
+    retrieved_knowledge: Optional[str] = None
+    
+    # Retrieve message metadata if available
+    message_metadata = context.chat_data.get('message_metadata', {})
+    is_reply = message_metadata.get('is_reply', False)
+    replied_to = message_metadata.get('replied_to', None)
+    
+    # Include this metadata in the log for debugging
+    if is_reply:
+        logger.info(f"Processing message which is a reply to: '{replied_to[:50]}...'")
     
     async with get_async_db() as db:
         try:
@@ -170,7 +192,9 @@ async def _process_buffered_messages(context: ContextTypes.DEFAULT_TYPE) -> None
                 extraction_result=extraction_result, 
                 current_target_field_id=current_target_field_id,
                 last_user_message=combined_message,
-                retrieved_knowledge=retrieved_knowledge 
+                retrieved_knowledge=retrieved_knowledge,
+                is_reply=is_reply,
+                replied_to=replied_to
             )
             
             # --- Update Session Status if Onboarding Just Completed ---
@@ -188,7 +212,18 @@ async def _process_buffered_messages(context: ContextTypes.DEFAULT_TYPE) -> None
 
         except Exception as e:
             logger.error(f"Error processing buffered message for user {user_id}, session {session_id}: {e}", exc_info=True)
-            final_response_text = "Whoops, something went wrong on my end. Could you try that again?"
+            
+            # Jin-like error responses
+            jin_error_responses = [
+                "ah, something's not working right with what you said. can you try that differently?",
+                "hmm, couldn't process that properly. mind rephrasing?",
+                "oops, got confused with that message. try saying it another way?",
+                "something's not clicking on my end with that input. can we try a different approach?",
+                "i'm having trouble understanding that. could you try explaining it differently?"
+            ]
+            import random
+            final_response_text = random.choice(jin_error_responses)
+            
             try:
                 # Try saving error response to DB
                 if session_id:
@@ -198,11 +233,51 @@ async def _process_buffered_messages(context: ContextTypes.DEFAULT_TYPE) -> None
                  logger.error(f"Failed to save bot error message to DB: {db_err}")
             # Sending the response happens outside the DB block
 
+    # --- Check if new messages arrived during processing ---
+    current_buffer_size = len(context.chat_data.get('message_buffer', []))
+    new_messages_arrived = current_buffer_size > initial_buffer_size
+    
+    if new_messages_arrived:
+        logger.info(f"New messages arrived during processing for chat {chat_id}. Not sending response yet. Buffer size changed from {initial_buffer_size} to {current_buffer_size}.")
+        # Clear processing state
+        context.chat_data[PROCESSING_STATE_KEY] = False
+        
+        # Reschedule processing to include the new messages
+        job_context_data = {"chat_id": chat_id, "user_id": user_id}
+        current_job_name = f'process-{chat_id}'
+        new_job = context.job_queue.run_once(
+            _process_buffered_messages, 
+            1.0,  # Short delay for quick reprocessing
+            chat_id=chat_id, 
+            name=current_job_name,
+            data=job_context_data
+        )
+        context.chat_data['processing_job_name'] = new_job.name
+        return
+    
     # --- Send Response --- (Outside the main DB transaction)
     try:
-        await context.bot.send_message(chat_id=chat_id, text=final_response_text)
+        # Use our new multipart message sender instead of the single message
+        await send_multipart_message(
+            bot=context.bot, 
+            chat_id=chat_id, 
+            text=final_response_text,
+            typing_delay=0.7,  # Slightly longer typing indicator for realism
+            send_delay=0.8  # Delay between message parts
+        )
     except Exception as send_error:
         logger.error(f"Failed to send message to chat {chat_id}: {send_error}")
+        # Fallback to single message if splitting fails
+        try:
+            await context.bot.send_message(chat_id=chat_id, text=final_response_text)
+        except Exception as fallback_error:
+            logger.error(f"Fallback message send also failed: {fallback_error}")
+    
+    # --- Clean up ---
+    # Clear buffer and processing state
+    context.chat_data.pop('message_buffer', None)
+    context.chat_data[PROCESSING_STATE_KEY] = False
+    logger.info(f"Finished processing for chat {chat_id}")
 
 
 # --- Main Handlers ---
@@ -278,8 +353,12 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             await update.message.reply_html(final_response_text)
             return
 
-    # Send the final response
-    await update.message.reply_html(final_response_text)
+    # Send the final response using multipart message
+    await send_multipart_message(
+        bot=context.bot,
+        chat_id=update.effective_chat.id,
+        text=final_response_text
+    )
 
 async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Buffers incoming text messages, sends typing action after a brief delay, and schedules processing."""
@@ -288,6 +367,27 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         return 
     
     message_text = update.message.text
+    
+    # Check if this message is a reply to a specific message
+    is_reply_to_bot = False
+    replied_message_text = None
+    
+    if update.message.reply_to_message:
+        reply_to = update.message.reply_to_message
+        # Check if the replied message was from the bot
+        if reply_to.from_user and reply_to.from_user.id == context.bot.id:
+            is_reply_to_bot = True
+            replied_message_text = reply_to.text
+            logger.info(f"User replied to bot message: '{replied_message_text[:50]}...'")
+    
+    # Add reply metadata to the context for use during processing
+    if 'message_metadata' not in context.chat_data:
+        context.chat_data['message_metadata'] = {}
+    
+    context.chat_data['message_metadata']['is_reply'] = is_reply_to_bot
+    if replied_message_text:
+        context.chat_data['message_metadata']['replied_to'] = replied_message_text
+    
     await _buffer_and_schedule_processing(message_text, update, context)
 
 async def handle_voice(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -357,25 +457,46 @@ async def _buffer_and_schedule_processing(message_text: str, update: Update, con
     await asyncio.sleep(1) # Keep the delay before typing
     await context.bot.send_chat_action(chat_id=chat_id, action=ChatAction.TYPING)
 
+    # Check if we're currently processing
+    is_processing = context.chat_data.get(PROCESSING_STATE_KEY, False)
+    
     # Initialize buffer if not present
     if 'message_buffer' not in context.chat_data:
         context.chat_data['message_buffer'] = []
     
+    # Add the message to the buffer
     context.chat_data['message_buffer'].append(message_text)
     context.chat_data['last_user'] = telegram_user 
+    
+    # If we're currently processing, don't schedule a new job
+    if is_processing:
+        logger.info(f"Message from user {user_id} received during processing. Added to buffer.")
+        return
 
-    # Remove existing job
+    # Check if this is a continuation of a previous message
+    is_continuation = len(context.chat_data.get('message_buffer', [])) > 1
+    
+    # Remove existing job if there is one
     if 'processing_job_name' in context.chat_data:
         current_jobs = context.job_queue.get_jobs_by_name(context.chat_data['processing_job_name'])
         for job in current_jobs:
             job.schedule_removal()
         context.chat_data.pop('processing_job_name', None)
+        # Log that we're extending buffering time for a continuation
+        if is_continuation:
+            logger.info(f"Extending buffer time for continuation message from user {user_id}")
 
-    # Schedule new job
+    # Schedule new job - use a longer delay if it's a continuation to allow for more typing
+    delay = MESSAGE_BUFFER_DELAY
     job_context_data = {"chat_id": chat_id, "user_id": user_id}
+    
+    # Always send a new typing indicator when extending the buffer time
+    if is_continuation:
+        await context.bot.send_chat_action(chat_id=chat_id, action=ChatAction.TYPING)
+    
     new_job = context.job_queue.run_once(
         _process_buffered_messages, 
-        MESSAGE_BUFFER_DELAY, 
+        delay, 
         chat_id=chat_id, 
         name=current_job_name,
         data=job_context_data
@@ -384,7 +505,44 @@ async def _buffer_and_schedule_processing(message_text: str, update: Update, con
     logger.debug(f"Scheduled processing job: {new_job.name} for chat {chat_id}")
 
 async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Log Errors caused by Updates."""
+    """Handle errors caused by Updates in a Jin-like way."""
     logger.error(f"Update {update} caused error {context.error}", exc_info=context.error)
+    
+    # Get chat_id and user_id where available
+    chat_id = None
+    user_id = None
+    
+    if update and hasattr(update, 'effective_chat'):
+        chat_id = update.effective_chat.id
+    if update and hasattr(update, 'effective_user'):
+        user_id = update.effective_user.id
+    
+    logger.info(f"Handling error for chat_id: {chat_id}, user_id: {user_id}")
+    
+    # Define Jin-like error responses
+    jin_error_responses = [
+        "ah, something's not working right on my end. let me try to fix it quick",
+        "oops, hit a snag. give me a sec to sort this out",
+        "something unexpected happened, let me reset real quick",
+        "hmm, we've got a technical glitch. not your fault! let me fix it",
+        "looks like the system hiccuped. let me get things back on track",
+        "hold up, something's not connecting right. i'll get it fixed"
+    ]
+    
+    # Select a random Jin-like error message
+    import random
+    error_message = random.choice(jin_error_responses)
+    
+    # For command handlers, add a specific instruction
+    if hasattr(context, 'error') and "Command" in str(context.error):
+        error_message += ". try sending a normal message instead of a command"
+    
+    # Try to send the error message if we have a chat_id
+    if chat_id:
+        try:
+            await context.bot.send_message(chat_id=chat_id, text=error_message)
+            logger.info(f"Sent Jin-like error message to chat {chat_id}")
+        except Exception as e:
+            logger.error(f"Failed to send error message to chat {chat_id}: {e}")
 
 print("Telegram handlers updated with voice message handling.") 

@@ -12,6 +12,7 @@ from telegram.ext import Application, CommandHandler, MessageHandler, filters
 from . import config
 from .utils import database
 from .telegram import handlers
+from .utils.gsheets_scheduler import setup_export_scheduler
 
 # Configure logging based on config
 logging.basicConfig(
@@ -107,6 +108,14 @@ def main() -> None:
 
     # Error handler
     application.add_error_handler(handlers.error_handler)
+    
+    # --- Set up Google Sheets Export Scheduler ---
+    # Default is every 3 hours, customize via env var if needed
+    export_interval = config.GSHEETS_EXPORT_INTERVAL_SECONDS
+    if setup_export_scheduler(application, export_interval):
+        logger.info(f"Google Sheets export scheduler set up with interval: {export_interval} seconds")
+    else:
+        logger.warning("Failed to set up Google Sheets export scheduler")
 
     # --- Start the Bot ---
     logger.info("Bot polling started.")

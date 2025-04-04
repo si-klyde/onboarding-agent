@@ -4,6 +4,20 @@ from dotenv import load_dotenv
 # Load environment variables from .env file
 load_dotenv()
 
+def get_env_var(name, default=None):
+    """Get an environment variable with a default value."""
+    value = os.getenv(name)
+    return default if value is None else value
+
+# Helper function to clean comments from env variables
+def clean_env_value(value, default=None):
+    """Remove comments and whitespace from environment variable values."""
+    if value is None:
+        return default
+    # Split by # and take the first part, then strip whitespace
+    cleaned = value.split('#')[0].strip()
+    return cleaned if cleaned else default
+
 # API Keys
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
 OPENAI_API_KEY = os.getenv("OPENAI_API_KEY")
@@ -16,6 +30,16 @@ PINECONE_INDEX_NAME = os.getenv("PINECONE_INDEX_NAME")
 
 # Grok Configuration
 GROK_MODEL = os.getenv("GROK_MODEL")
+
+# Google Sheets Configuration
+GOOGLE_SHEETS_SPREADSHEET_ID = os.getenv("GOOGLE_SHEETS_SPREADSHEET_ID")
+GOOGLE_SHEETS_CREDENTIALS_FILE = os.getenv("GOOGLE_SHEETS_CREDENTIALS_FILE", "credentials.json") 
+GOOGLE_SHEETS_SHEET_NAME = os.getenv("GOOGLE_SHEETS_SHEET_NAME", "Onboarding Data")
+# Clean comment from value before converting
+raw_interval = os.getenv("GSHEETS_EXPORT_INTERVAL_SECONDS", str(60 * 60 * 3))
+GSHEETS_EXPORT_INTERVAL_SECONDS = int(clean_env_value(raw_interval, 60 * 60 * 3))
+raw_threshold = os.getenv("INACTIVE_HOURS_THRESHOLD", "6")
+INACTIVE_HOURS_THRESHOLD = int(clean_env_value(raw_threshold, 6))
 
 # PostgreSQL Configuration
 POSTGRES_HOST = os.getenv("POSTGRES_HOST")
