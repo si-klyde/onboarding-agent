@@ -42,7 +42,7 @@ class ContextBuilder:
                 self.onboarding_data[field.field_name] = field.field_value
         logger.debug(f"Loaded onboarding data for session {self.session_id}: {self.onboarding_data}")
 
-    async def build(self, include_messages: bool = True, message_limit: int = 20, include_onboarding_status: bool = True):
+    async def build(self, include_messages: bool = True, message_limit: int = 40, include_onboarding_status: bool = True):
         """Loads messages and onboarding data."""
         if include_messages:
             await self._load_messages(limit=message_limit)

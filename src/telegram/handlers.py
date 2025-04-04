@@ -99,7 +99,7 @@ async def _process_buffered_messages(context: ContextTypes.DEFAULT_TYPE) -> None
                 if extraction_result == "[USER_REFUSED]":
                     if matched_field_id in initial_pending_fields:
                         field_value_to_save = "[SKIPPED]"
-                        await crud.update_onboarding_field(db, session_id, matched_field_id, field_value_to_save)
+                        await crud.save_onboarding_field(db, session_id, matched_field_id, field_value_to_save)
                         cb.onboarding_data[matched_field_id] = field_value_to_save
                         logger.info(f"User skipped field '{matched_field_id}'. Marked in DB.")
                         processed_field_id = matched_field_id
@@ -110,7 +110,7 @@ async def _process_buffered_messages(context: ContextTypes.DEFAULT_TYPE) -> None
                         
                 elif extraction_result is not None: # Valid answer extracted
                     field_value_to_save = extraction_result.strip()
-                    await crud.update_onboarding_field(db, session_id, matched_field_id, field_value_to_save)
+                    await crud.save_onboarding_field(db, session_id, matched_field_id, field_value_to_save)
                     cb.onboarding_data[matched_field_id] = field_value_to_save
                     logger.info(f"Successfully extracted and updated field '{matched_field_id}'.")
                     processed_field_id = matched_field_id

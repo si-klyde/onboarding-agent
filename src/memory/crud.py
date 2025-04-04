@@ -7,6 +7,9 @@ from .models import User, ConversationSession, Message, OnboardingField, SenderT
 
 logger = logging.getLogger(__name__)
 
+# Define fields that must have only one entry per session
+SINGLE_ENTRY_FIELDS = {"display_name", "primary_goal", "telegram_handle"}
+
 async def get_or_create_user(db: AsyncSession, telegram_user: dict) -> User:
     """Gets a user by Telegram ID or creates a new one if not found."""
     telegram_id = str(telegram_user.id)
@@ -97,32 +100,44 @@ async def add_message(db: AsyncSession, session_id: str, sender: SenderType, con
     return new_message
 
 async def get_onboarding_field(db: AsyncSession, session_id: str, field_name: str) -> OnboardingField | None:
-    """Gets a specific onboarding field for a session."""
+    """Gets a specific onboarding field for a session (useful for single-entry fields)."""
     stmt = select(OnboardingField).where(
         OnboardingField.session_id == session_id,
         OnboardingField.field_name == field_name
-    )
+    ).order_by(OnboardingField.updated_at.desc()).limit(1) # Get the latest if multiple exist accidentally
     result = await db.execute(stmt)
     field = result.scalar_one_or_none()
     return field
 
-async def update_onboarding_field(db: AsyncSession, session_id: str, field_name: str, field_value: str) -> OnboardingField:
-    """Creates or updates (upserts) an onboarding field for a session."""
-    # Attempt to get the existing field first
-    existing_field = await get_onboarding_field(db, session_id, field_name)
+async def save_onboarding_field(db: AsyncSession, session_id: str, field_name: str, field_value: str) -> OnboardingField:
+    """Saves an onboarding field.
+    - Updates the existing entry for SINGLE_ENTRY_FIELDS.
+    - Creates a new entry for other (multi-entry) fields.
+    """
     
-    if existing_field:
-        # Field exists, update its value
-        logger.info(f"Updating onboarding field '{field_name}' for session {session_id}")
-        existing_field.field_value = field_value
-        # existing_field.updated_at will be updated automatically by SQLAlchemy's onupdate
-        # Ensure the object is added to the session if it wasn't tracked or if state needs merging
-        db.add(existing_field)
-        # No need to flush or refresh usually, commit handles it.
-        return existing_field
+    if field_name in SINGLE_ENTRY_FIELDS:
+        # For single-entry fields, try to update the existing one or create if not found
+        existing_field = await get_onboarding_field(db, session_id, field_name)
+        if existing_field:
+            logger.info(f"Updating single-entry field '{field_name}' for session {session_id}")
+            existing_field.field_value = field_value
+            db.add(existing_field) # Mark for update
+            return existing_field
+        else:
+            # Field doesn't exist, create it (behaves like multi-entry creation)
+            logger.info(f"Creating single-entry field '{field_name}' for session {session_id}")
+            field_id = str(uuid.uuid4())
+            new_field = OnboardingField(
+                id=field_id,
+                session_id=session_id,
+                field_name=field_name,
+                field_value=field_value
+            )
+            db.add(new_field)
+            return new_field
     else:
-        # Field does not exist, create a new one
-        logger.info(f"Creating onboarding field '{field_name}' for session {session_id}")
+        # For multi-entry fields, always create a new record
+        logger.info(f"Creating multi-entry field '{field_name}' for session {session_id}")
         field_id = str(uuid.uuid4())
         new_field = OnboardingField(
             id=field_id,
@@ -131,7 +146,20 @@ async def update_onboarding_field(db: AsyncSession, session_id: str, field_name:
             field_value=field_value
         )
         db.add(new_field)
-        # No need to flush or refresh, commit handles it.
         return new_field
 
-print("CRUD functions updated (update_onboarding_field fixed).") 
+# Rename the old update function to avoid confusion if it's used elsewhere (unlikely)
+async def _legacy_update_onboarding_field_overwrites(db: AsyncSession, session_id: str, field_name: str, field_value: str) -> OnboardingField:
+    """Original function: Creates or updates (upserts) an onboarding field for a session."""
+    existing_field = await get_onboarding_field(db, session_id, field_name) 
+    if existing_field:
+        existing_field.field_value = field_value
+        db.add(existing_field)
+        return existing_field
+    else:
+        field_id = str(uuid.uuid4())
+        new_field = OnboardingField(id=field_id, session_id=session_id, field_name=field_name, field_value=field_value)
+        db.add(new_field)
+        return new_field
+
+print("CRUD functions updated for multi-entry onboarding fields.") 

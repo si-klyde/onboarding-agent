@@ -95,11 +95,6 @@ class OnboardingField(Base):
     # Relationship back to ConversationSession
     session = relationship("ConversationSession", back_populates="onboarding_fields")
 
-    # Unique constraint per session and field name
-    __table_args__ = (
-        UniqueConstraint('session_id', 'field_name', name='uq_session_field_name'),
-    )
-
     def __repr__(self):
         return f"<OnboardingField(id='{self.id}', session_id='{self.session_id}', field_name='{self.field_name}')>"
 
