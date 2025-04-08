@@ -61,6 +61,13 @@ COPY reset_db.py .
 # Set NLTK_DATA environment variable (redundant but harmless)
 ENV NLTK_DATA=/usr/local/share/nltk_data
 
+# Verify Python version before startup
+USER root
+RUN echo "Python version check:" && python --version && echo "F-string support should be available in Python 3.6+"
+# Verify f-string compatibility by running a simple test
+RUN python -c "name='Docker'; print(f'Hello {name}, f-strings are working!')"
+USER app
+
 # Switch to the non-root user
 USER app
 
