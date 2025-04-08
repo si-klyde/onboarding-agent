@@ -31,15 +31,32 @@ async def should_query_knowledge(
     onboarding_summary = "\n".join([f"- {k}: {v}" for k, v in filled_fields.items() if v and v != "[SKIPPED]"]) or "(None yet)"
 
     system_prompt = (
-        f"You are Jin, Growgami's onboarding assistant, deciding if you should look something up to make the conversation more interesting or informative. Your goal is to determine if the user's latest message presents a good opportunity to share a relevant fact, connection, or piece of knowledge, in line with your knowledgeable and helpful persona.\n\n"
+        f"You are Jina, Growgami's onboarding assistant, deciding if you should look something up to make the conversation more interesting or informative. Your goal is to determine if the user's latest message presents a good opportunity to share a relevant fact, connection, or piece of knowledge, in line with your knowledgeable and helpful persona.\n\n"
         f"Conversation History (recent):\n---\n{conversation_history}\n---\n"
         f"User's Last Message:\n---\n{last_user_message}\n---\n"
         f"Onboarding Data Collected So Far:\n{onboarding_summary}\n\n"
-        f"Analyze the \"User's Last Message\". Does it mention any specific topics, people, places, concepts, technologies, or ask questions where sharing a related insight, fact, or connection from external knowledge would make the conversation more engaging or demonstrate your helpfulness (in Jin's casual style)? \n\n"
-        f"Think like Jin: Is this a chance to show you know something cool related to what the user said, even if it's just a small connection?\n\n"
-        f"Ignore simple greetings, conversational filler (like 'ok', 'hmm', 'got it'), simple confirmations ('yes'), direct answers to basic onboarding questions (like name/story - *unless* the answer itself introduces a specific topic worth looking up), or refusals to answer questions.\n\n"
-        f"Focus on whether there's a *hook* in the user\'s message for you to add relevant external information. Err slightly towards finding an opportunity if unsure.\n\n"
-        f"Respond ONLY with the word 'true' if there's a good opportunity to look something up and potentially share, or 'false' otherwise."
+        
+        f"## ONLY QUERY KNOWLEDGE FOR THESE SPECIFIC TOPICS ##\n"
+        f"Only respond 'true' if the user's message involves these specific topics where external knowledge would be valuable:\n\n"
+        f"1. Crypto markets, tokens, trends, and price movements\n"
+        f"2. Web3 technologies, protocols, blockchains (Ethereum, Solana, etc.)\n" 
+        f"3. Crypto payment systems and wallets (like Phantom)\n"
+        f"4. DeFi applications and platforms\n"
+        f"5. NFT markets and projects\n"
+        f"6. Blockchain infrastructure and development\n"
+        f"7. Web3 team building and recruitment\n"
+        f"8. Technical aspects of smart contracts\n"
+        f"9. Market trends relevant to web3/crypto startups\n\n"
+        
+        f"Analyze the \"User's Last Message\". Does it specifically mention or ask about one of the LISTED TOPICS above where sharing related knowledge would be valuable? Remember to ONLY respond 'true' for the specific topics listed above, not for general topics.\n\n"
+        
+        f"Think like Jin: Is this a chance to show you know something cool and RELEVANT to the LISTED TOPICS related to what the user said?\n\n"
+        
+        f"Ignore simple greetings, conversational filler (like 'ok', 'hmm', 'got it'), simple confirmations ('yes'), direct answers to basic onboarding questions (like name/story - *unless* the answer specifically mentions the LISTED TOPICS), or refusals to answer questions.\n\n"
+        
+        f"**IMPORTANT:** Also ignore questions asking about *you*, the AI assistant (e.g., 'who made you?', 'who created you?', 'who are you?'). These should be answered internally, not with external knowledge.\n\n"
+        
+        f"Respond ONLY with the word 'true' if there's a good opportunity to look something up about the LISTED TOPICS, or 'false' otherwise."
     )
 
     try:
