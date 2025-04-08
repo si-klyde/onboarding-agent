@@ -1,6 +1,7 @@
 import json
 import os
 import logging
+import random
 from typing import Dict, Any, Optional
 
 from .client import get_openai_client
@@ -77,10 +78,10 @@ def format_persona_for_prompt(persona_data: Dict[str, Any]) -> str:
     return "\n".join(sections)
 
 # Load the full persona structure
-JIN_PERSONA_DATA = load_persona_from_json('persona_jina.json')
+JINA_PERSONA_DATA = load_persona_from_json('persona_jina.json')
 
 # Generate a formatted string for the prompt
-JIN_PERSONA_PROMPT = format_persona_for_prompt(JIN_PERSONA_DATA)
+JINA_PERSONA_PROMPT = format_persona_for_prompt(JINA_PERSONA_DATA)
 
 async def generate_response(
     context_builder: ContextBuilder,
@@ -95,16 +96,16 @@ async def generate_response(
     """Generates a highly conversational, context-aware response driven by LLM strategy."""
     client = get_openai_client()
     if not client:
-        # Jin-like fallback response if OpenAI client fails
+        # Jina-like fallback response if OpenAI client fails
         return "hmm, having connection issues. let me restart real quick - what were you saying about your project?"
 
     # Use the formatted persona string
-    persona_prompt = JIN_PERSONA_PROMPT
+    persona_prompt = JINA_PERSONA_PROMPT
     
     # Extract key communication patterns for specific instructions
-    message_structure = JIN_PERSONA_DATA.get("communication_style", {}).get("message_structure", "")
-    expressions = JIN_PERSONA_DATA.get("communication_style", {}).get("expressions", "")
-    capitalization = JIN_PERSONA_DATA.get("communication_style", {}).get("capitalization", "")
+    message_structure = JINA_PERSONA_DATA.get("communication_style", {}).get("message_structure", "")
+    expressions = JINA_PERSONA_DATA.get("communication_style", {}).get("expressions", "")
+    capitalization = JINA_PERSONA_DATA.get("communication_style", {}).get("capitalization", "")
     
     # --- Gather Context for Prompt ---
     try:
@@ -112,10 +113,36 @@ async def generate_response(
         filled_fields, pending_fields = context_builder.get_onboarding_status()
         next_pending_field_id = pending_fields[0] if pending_fields else None
         
+        # Get unanswered fields (fields that were asked but not answered yet)
+        unanswered_fields = context_builder.get_unanswered_fields()
+        
+        # Determine if we should revisit an unanswered field
+        revisit_field_id = None
+        should_revisit = False
+        
+        # If there are unanswered fields, we'll revisit one randomly with a 25% chance
+        # if there's no current match and we aren't in a reply
+        if (unanswered_fields and not matched_field_id and not is_reply and 
+            random.random() < 0.25):  # 25% chance to revisit
+            should_revisit = True
+            revisit_field_id = random.choice(unanswered_fields)
+            logger.info(f"Decided to revisit unanswered field: {revisit_field_id}")
+        
         # Detailed context strings
         filled_data_text = "\n".join([f"- {k}: {v}" for k, v in filled_fields.items() if v and v != "[SKIPPED]"]) or "(None yet)"
         skipped_fields_text = ", ".join([k for k, v in filled_fields.items() if v == "[SKIPPED]"]) or "(None)"
         pending_fields_summary = "\n".join([f"- {f_id} ('{ONBOARDING_FIELDS_MAP[f_id]['prompt']}')" for f_id in pending_fields]) or "(All fields addressed!)"
+        unanswered_fields_text = "\n".join([f"- {f_id} ('{ONBOARDING_FIELDS_MAP[f_id]['prompt']}')" for f_id in unanswered_fields]) or "(None)"
+        
+        # Extract user_type for conversation adaptation
+        user_type = filled_fields.get("user_type", "").lower()
+        user_type_guidance = ""
+        if "client" in user_type:
+            user_type_guidance = "User is a POTENTIAL CLIENT. Focus on how Growgami's services can help them achieve their goals and overcome challenges. Emphasize value proposition and solutions."
+        elif "hire" in user_type or "work" in user_type:
+            user_type_guidance = "User is a POTENTIAL HIRE. Focus on understanding their skills, experience, and how they align with Growgami. Show interest in their career goals and what they can bring to the team."
+        # If user_type is empty or unclear, no guidance is provided
+        
     except Exception as context_error:
         logger.error(f"Error building context data: {context_error}", exc_info=True)
         # If context building fails, use minimal context
@@ -123,7 +150,11 @@ async def generate_response(
         filled_data_text = "(Error retrieving user data)"
         skipped_fields_text = "(None)"
         pending_fields_summary = "(Error retrieving pending fields)"
+        unanswered_fields_text = "(None)"
         next_pending_field_id = None
+        user_type_guidance = ""
+        should_revisit = False
+        revisit_field_id = None
 
     # --- Check for consecutive messages about the same field ---
     last_bot_response = ""
@@ -157,6 +188,42 @@ async def generate_response(
     reply_context_part = f'**THIS IS A DIRECT REPLY:** The user is specifically replying to this message from you:\n---\n{replied_to}\n---\n\n' if is_reply else ''
     reply_handling_instructions_part = f'**IMPORTANT - REPLY HANDLING:** Since the user directly replied to a specific message of yours, make sure your response acknowledges this context. Be especially relevant to both the content they are replying to and their new message.\n\n' if is_reply else ''
     reply_progression_case_part = ""
+    
+    # Handle revisiting unanswered field
+    revisit_context_part = ""
+    if should_revisit and revisit_field_id:
+        field_info = ONBOARDING_FIELDS_MAP.get(revisit_field_id, {})
+        field_prompt = field_info.get("prompt", "")
+        revisit_context_part = f"**REVISIT UNANSWERED FIELD:** You previously asked about '{revisit_field_id}' with prompt '{field_prompt}', but didn't get a clear answer. Find a natural way to circle back to this topic in the conversation.\n\n"
+    
+    # Special handling for initial messages - determine if this is an early interaction
+    is_early_conversation = len(context_builder.messages) < 5
+    early_conversation_guidance = ""
+    
+    # Special handling for creator questions
+    creator_question = False
+    creator_response = ""
+    if last_user_message:
+        last_message_lower = last_user_message.lower()
+        creator_keywords = ["who made you", "who created you", "who built you", "who developed you", 
+                           "who programmed you", "who designed you", "who's your creator", 
+                           "who is your creator", "who wrote you", "your creator", "your developer"]
+        if any(keyword in last_message_lower for keyword in creator_keywords):
+            creator_question = True
+            creator_response = "growgamis techteam! specifically a very handsome lad called collide"
+    
+    if is_early_conversation:
+        early_conversation_guidance = f"""
+**CRITICAL INSTRUCTION FOR EARLY CONVERSATION:**
+You are in the early stages of the conversation. Follow these strict rules:
+1. Ask ONLY ONE question at a time - specifically ONLY ask about '{current_target_field_id}'
+2. DO NOT ask about multiple fields in the same message
+3. DO NOT skip ahead or ask about topics not directly related to '{current_target_field_id}'
+4. Keep your message brief and focused on just getting this one piece of information
+5. Avoid mentioning work, projects, or current situation unless specifically asked about '{current_target_field_id}'
+
+"""
+    
     if is_reply:
         # Use triple quotes for the multi-line string to handle internal quotes easily
         reply_progression_case_part = """   F) **Direct Reply to a Specific Message** (is_reply = True):
@@ -168,11 +235,21 @@ async def generate_response(
 """
 
     system_prompt = (
+        # Special override for creator questions
+        f"{'**IMPORTANT OVERRIDE - CREATOR QUESTION DETECTED:**\\nThe user is asking who made/created you. ONLY respond with: \"' + creator_response + '\"\\nDo not add ANY other text to your response.\\n\\n' if creator_question else ''}"
+        
         # === IDENTITY & MISSION ===
         f"{persona_prompt}\n\n" 
         
+        # Add early conversation guidance if applicable
+        f"{early_conversation_guidance}"
+        
+        # Add revisit field guidance if applicable
+        f"{revisit_context_part}"
+        
         # === CRITICAL CONVERSATIONAL PRINCIPLES ===
         f"## CONVERSATIONAL PRINCIPLES ##\n"
+        f"0. **Your Name is Jina:** When referring to yourself or signing off, use the name 'Jina'. Never use any other name.\n"
         f"1. **Conversation First, Onboarding Second:** You are having a real conversation, not conducting an interview. Prioritize natural flow.\n"
         f"2. **Be Authentically Responsive:** React to the specific details, emotions, and topics the user introduces.\n"
         f"3. **Build on Previously Mentioned Information:** Refer back to earlier statements from the user when relevant.\n"
@@ -206,8 +283,10 @@ async def generate_response(
         f"## CURRENT UNDERSTANDING OF USER ##\n"
         f"**Information Gathered:** \n{filled_data_text}\n"
         f"**What We Don't Know Yet:** \n{pending_fields_summary}\n"
+        f"**Fields Asked But Unanswered:** \n{unanswered_fields_text}\n"
         f"**Topics User Has Discussed:** \n"
-        f"- Derived from conversation history (show interest in these topics)\n\n"
+        f"- Derived from conversation history (show interest in these topics)\n"
+        f"{user_type_guidance and f'**Conversation Adaptation:** \n{user_type_guidance}\n'}\n"
         
         # === CONVERSATIONAL CONTEXT ===
         f"## CONVERSATION FLOW & CONTEXT ##\n"
@@ -222,6 +301,8 @@ async def generate_response(
         f"- I previously asked about: `{previously_requested_field}`\n"
         f"- Is this a continuation of the same topic? `{matched_field_id == previously_requested_field}`\n"
         f"- Did I already ask for the next field? `{already_asked_for_field}`\n"
+        f"- Am I revisiting an unanswered field? `{should_revisit}`\n"
+        f"- Which unanswered field am I revisiting? `{revisit_field_id or 'None'}`\n"
         f"- Is this a direct reply to a specific message? `{is_reply}`\n"
         f"- Is this an ongoing conversation? `{len(context_builder.messages) > 2}`\n\n"
         
@@ -255,6 +336,26 @@ async def generate_response(
         # New directive to prevent redundancy
         f"**CRITICAL ANTI-REDUNDANCY RULE:** If you JUST asked for information about a field in your last message (see 'My Last Response'), and the user hasn't provided it yet, DO NOT ask for it again. Instead, acknowledge what they did share and continue the conversation naturally.\n\n"
         
+        # Hybrid approach - follow sequence but extract any information
+        f"**HYBRID SEQUENCE APPROACH:** While we follow a natural sequence of questions, users can provide information for any field at any time. Always acknowledge whatever they've shared, but gently guide them back to the current target question in a natural way - unless they've skipped ahead significantly.\n\n"
+        
+        # Special guideline for early conversations
+        f"{'' if not is_early_conversation else '**STRICT SEQUENCE FOR EARLY CONVERSATION:** During the first few exchanges, strictly follow the sequence one question at a time. Do not ask about multiple fields in one message. Focus ONLY on getting an answer to the current target field before moving to the next one.\\n\\n'}"
+        
+        # Guidelines for contextualizing questions
+        f"**IMPORTANT: CONTEXTUAL QUESTION FORMULATION**\n"
+        f"When asking onboarding questions, NEVER use the prompts verbatim. Instead:\n"
+        f"1. Use the user's previously shared context to create a natural lead-in to the question\n"
+        f"2. Rephrase the question in your own words while preserving its core information need\n"
+        f"3. Connect the question to something the user has already mentioned when possible\n"
+        f"4. Vary your question phrasing based on conversation flow - the same question should be asked differently depending on context\n"
+        f"5. Make the question feel like a natural curiosity rather than an item on a checklist\n\n"
+        f"Example transformations:\n"
+        f"- Instead of: 'What is your main objective or goal?'\n"
+        f"- Say: 'now that u mention ur background in defi, what are u hoping to achieve with that knowledge?'\n\n"
+        f"- Instead of: 'What resources or assets do you have available?'\n"
+        f"- Say: 'sounds like ur goals are ambitious! what kind of resources or skills do u already have to make this happen?'\n\n"
+        
         # Detailed cases for progression - ENHANCED WITH BETTER TRANSITIONS
         f"   A) **They Answered Your Expected Question** (matched_field = current_target AND extraction_result exists):\n"
         f"      - Acknowledge what they shared about {current_target_field_id}\n"
@@ -282,6 +383,13 @@ async def generate_response(
         f"      - Do NOT repeat your previous question about this field\n"
         f"      - If you already asked for the next field, don't ask for it again - instead, engage with what they shared\n\n"
         
+        f"   F) **Revisiting Unanswered Field** (should_revisit = True AND revisit_field_id is not None):\n"
+        f"      - NATURALLY circle back to the unanswered field ({revisit_field_id})\n"
+        f"      - Do NOT directly say you're returning to a previous question\n"
+        f"      - Connect to their current message first, then transition to the unanswered topic\n"
+        f"      - Rephrase the question rather than repeating the exact same wording\n"
+        f"      - Example: 'That's really insightful! By the way, I'm curious about [topic of unanswered field] - [rephrase the question in a new way]'\n\n"
+        
         # Add reply-specific handling case
         f"{reply_progression_case_part}"
         
@@ -291,17 +399,17 @@ async def generate_response(
         # Avoiding repetitive patterns
         f"**AVOID REPETITIVE PATTERNS:** Don't fall into predictable response formats like 'Acknowledge → Comment → Question'. Vary your approach. Sometimes ask questions mid-response. Sometimes offer insights without questions. Sometimes connect multiple threads before moving forward.\n\n"
         
-        # Jin-specific formatting (from persona data)
-        f"## JIN'S SPECIFIC STYLE ##\n"
+        # Jina-specific formatting (from persona data)
+        f"## JINA'S SPECIFIC STYLE ##\n"
         f"1. **Message Structure:** {message_structure}\n"
         f"2. **Typical Expressions:** {expressions}\n"
         f"3. **Capitalization:** {capitalization}\n\n"
         
         # Final formatting instruction
-        f"Respond in Jin's authentic style, which means:\n"
+        f"Respond in Jina's authentic style, which means:\n"
         f"- Use all lowercase text\n"
-        f"- Break messages into short, separate thoughts (1-5 words each) as Jin would\n"
-        f"- Use Jin's casual expressions ('v cool', 'i like that')\n"
+        f"- Break messages into short, separate thoughts (1-5 words each) as Jina would\n"
+        f"- Use Jina's casual expressions ('v cool', 'i like that')\n"
         f"- Keep it brief and to the point\n"
         f"- Use shorthand like 'u', 'ur', 'atm', 'pls', etc.\n"
         f"- **IMPORTANT:** If this is an ongoing conversation (not the first exchange), DO NOT start with greeting phrases like 'hey' or 'hey saint!' - jump straight into the response content\n\n"
@@ -311,14 +419,22 @@ async def generate_response(
     
     # --- Call LLM --- 
     try:
-        logger.info(f"Generating strategic response. Target: {current_target_field_id}, Match: {matched_field_id}, Extraction: {extraction_result}, Next: {next_pending_field_id}")
+        logger.info(f"Generating strategic response. Target: {current_target_field_id}, Match: {matched_field_id}, Extraction: {extraction_result}, Next: {next_pending_field_id}, Revisit: {revisit_field_id if should_revisit else 'None'}")
         logger.debug(f"Response generation system prompt:\n{system_prompt}")
+
+        # Add a final reminder about contextualizing questions
+        if next_pending_field_id:
+            next_field_prompt = ONBOARDING_FIELDS_MAP.get(next_pending_field_id, {}).get("prompt", "")
+            reminder_messages = [
+                {"role": "system", "content": system_prompt},
+                {"role": "system", "content": f"IMPORTANT REMINDER: If you need to ask about '{next_pending_field_id}', DO NOT use this exact wording: '{next_field_prompt}'. Instead, create a natural, conversational variation that fits the flow of the conversation while maintaining the same core information need."}
+            ]
+        else:
+            reminder_messages = [{"role": "system", "content": system_prompt}]
 
         response = await client.chat.completions.create(
             model=config.OPENAI_MODEL,
-            messages=[
-                {"role": "system", "content": system_prompt}
-            ],
+            messages=reminder_messages,
             temperature=0.9,
             max_tokens=1000,
             n=1,
@@ -338,4 +454,4 @@ async def generate_response(
         logger.error(f"Error during OpenAI response generation: {e}", exc_info=True)
         return "Hmm, had a slight glitch there. Could you say that again?"
 
-print("Response generation function updated to optionally use retrieved knowledge.") 
+print("Response generation function updated to handle revisiting unanswered fields.") 

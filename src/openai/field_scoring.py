@@ -1,6 +1,6 @@
 import logging
 import json
-from typing import List, Dict, Optional
+from typing import List, Dict, Optional, Tuple
 
 from .client import get_openai_client
 from .. import config
@@ -12,21 +12,21 @@ logger = logging.getLogger(__name__)
 async def score_message_against_fields(
     context_builder: ContextBuilder,
     user_message: str,
-    pending_fields: List[str]
+    all_fields: List[str]
 ) -> Optional[str]: # Return type is now Optional[str] (the field ID or None)
     """Identifies which single onboarding field a user message best answers using OpenAI.
 
     Args:
         context_builder: An instance of ContextBuilder already built with context.
         user_message: The latest message from the user.
-        pending_fields: A list of field IDs that are currently pending.
+        all_fields: A list of all field IDs to check against (typically ONBOARDING_FIELD_ORDER).
 
     Returns:
-        The ID of the best matching pending field, or None if no clear match is found
+        The ID of the best matching field, or None if no clear match is found
         or if scoring fails.
     """
-    if not pending_fields:
-        logger.info("No pending fields to score against.")
+    if not all_fields:
+        logger.info("No fields to score against.")
         return None
 
     client = get_openai_client()
@@ -34,8 +34,11 @@ async def score_message_against_fields(
         logger.error("OpenAI client is not available for field scoring.")
         return None
 
-    # Use the context builder to format the specific prompt for scoring
-    scoring_prompt = context_builder.format_prompt_for_scoring(user_message, pending_fields)
+    # Get filled and pending fields for hybrid approach awareness
+    filled_fields, pending_fields = context_builder.get_onboarding_status()
+    
+    # Use the context builder to format the specific prompt for scoring against ALL fields
+    scoring_prompt = context_builder.format_prompt_for_scoring(user_message, all_fields)
 
     try:
         logger.info(f"Requesting OpenAI field identification for: '{user_message[:50]}...'")
@@ -54,24 +57,30 @@ async def score_message_against_fields(
         result_text = response.choices[0].message.content.strip()
         logger.debug(f"Raw field identification response from OpenAI: '{result_text}'")
 
-        # Validate the response
+        # Validate the response - now accept any valid field, not just pending ones
         if result_text == "None":
             logger.info("OpenAI indicated no clear field match ('None').")
             return None
-        elif result_text in pending_fields:
-            # Check if the returned ID is actually one of the fields we asked about
-            logger.info(f"OpenAI identified best match: '{result_text}'")
+        elif result_text in all_fields:
+            # Valid field identified, even if already filled
+            is_pending = result_text in pending_fields
+            is_filled = result_text in filled_fields
+            
+            if is_pending:
+                logger.info(f"OpenAI identified pending field: '{result_text}'")
+            elif is_filled:
+                logger.info(f"OpenAI identified already filled field: '{result_text}' - will update/append")
+            else:
+                logger.warning(f"OpenAI identified valid field '{result_text}' with unusual status")
+                
+            # Return the field ID regardless of status - handlers will decide what to do
             return result_text
-        elif result_text in ONBOARDING_FIELD_ORDER:
-             # It identified a valid field, but one that wasn't pending right now
-             logger.warning(f"OpenAI identified field '{result_text}', but it was not in the pending list {pending_fields}. Treating as no match.")
-             return None
         else:
-            logger.error(f"Received unexpected/invalid field ID from OpenAI: '{result_text}'. Expected one of {pending_fields} or 'None'.")
+            logger.error(f"Received unexpected/invalid field ID from OpenAI: '{result_text}'. Expected one of {all_fields} or 'None'.")
             return None
 
     except Exception as e:
         logger.error(f"Error during OpenAI field identification: {e}", exc_info=True)
         return None # Indicate failure
 
-print("Field scoring function updated for single field identification.") 
+print("Field scoring function updated for hybrid approach - scoring against all fields.") 

@@ -8,7 +8,7 @@ from .models import User, ConversationSession, Message, OnboardingField, SenderT
 logger = logging.getLogger(__name__)
 
 # Define fields that must have only one entry per session
-SINGLE_ENTRY_FIELDS = {"display_name", "primary_goal", "telegram_handle"}
+SINGLE_ENTRY_FIELDS = {"display_name", "user_type", "primary_goal", "telegram_handle"}
 
 async def get_or_create_user(db: AsyncSession, telegram_user: dict) -> User:
     """Gets a user by Telegram ID or creates a new one if not found."""

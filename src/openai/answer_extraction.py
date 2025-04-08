@@ -52,6 +52,7 @@ async def extract_answer(
         f"    *   Synthesize all relevant pieces of information *from the User\'s Latest Message and any direct references to history* into a single, coherent answer that fully addresses the 'Target Question'.\n"
         f"    *   **Be complete but concise.** Remove conversational filler (\"well...\", \"I guess...\", \"so yeah\"), but include all essential details needed to answer the question thoroughly. For list-based questions (like resources/challenges), extract the distinct items.\n"
         f"    *   If, after careful analysis, the message contains *no relevant information* to answer the Target Question, respond ONLY with `None`.\n\n"
+        f"{'**SPECIAL INSTRUCTION FOR USER_TYPE FIELD:** If this is a user_type question, your answer MUST be EXACTLY "potential client" OR "potential hire" - do not return any other text or variations.\n\n' if matched_field_id == 'user_type' else ''}"
         f"Output Format: Respond ONLY with the single extracted answer string OR `[USER_REFUSED]` OR `None`. Do not add explanations."
     )
 
@@ -80,6 +81,19 @@ async def extract_answer(
             logger.info(f"No answer or refusal detected for field '{matched_field_id}'.")
             return None
         elif extracted_result:
+            # Special post-processing for user_type field
+            if matched_field_id == "user_type":
+                extracted_lower = extracted_result.lower()
+                if "client" in extracted_lower:
+                    logger.info(f"Normalized user_type answer to 'potential client'")
+                    return "potential client"
+                elif "hire" in extracted_lower:
+                    logger.info(f"Normalized user_type answer to 'potential hire'")
+                    return "potential hire"
+                else:
+                    logger.warning(f"Invalid user_type answer: '{extracted_result}', returning None")
+                    return None
+            
             logger.info(f"Extracted answer for '{matched_field_id}': '{extracted_result[:100]}...'")
             return extracted_result
         else:

@@ -105,8 +105,10 @@ async def _process_buffered_messages(context: ContextTypes.DEFAULT_TYPE) -> None
             current_target_field_id = initial_pending_fields[0] if initial_pending_fields else None
 
             # --- Score Message (for onboarding fields) --- 
+            # Use the hybrid approach - check against ALL fields
             matched_field_id = None
             if ONBOARDING_FIELD_ORDER:
+                # Send all fields to check, not just pending ones
                 matched_field_id = await score_message_against_fields(cb, combined_message, ONBOARDING_FIELD_ORDER)
                 
             # --- Process Score, Extract Answer, Update State (for onboarding fields) --- 
@@ -119,27 +121,23 @@ async def _process_buffered_messages(context: ContextTypes.DEFAULT_TYPE) -> None
                 extraction_result = await extract_answer(cb, combined_message, matched_field_id)
 
                 if extraction_result == "[USER_REFUSED]":
-                    if matched_field_id in initial_pending_fields:
-                        field_value_to_save = "[SKIPPED]"
-                        await crud.save_onboarding_field(db, session_id, matched_field_id, field_value_to_save)
-                        cb.onboarding_data[matched_field_id] = field_value_to_save
-                        logger.info(f"User skipped field '{matched_field_id}'. Marked in DB.")
-                        processed_field_id = matched_field_id
-                        is_refusal = True # Keep flag for now, though LLM gets full result
-                    else:
-                        logger.warning(f"User tried to refuse non-pending field '{matched_field_id}'. Ignoring.")
-                        # Let extraction_result = "[USER_REFUSED]" pass to generate_response
-                        
+                    # Allow refusal for any field, not just pending ones
+                    field_value_to_save = "[SKIPPED]"
+                    await crud.save_onboarding_field(db, session_id, matched_field_id, field_value_to_save)
+                    cb.onboarding_data[matched_field_id] = field_value_to_save
+                    logger.info(f"User skipped field '{matched_field_id}'. Marked in DB.")
+                    processed_field_id = matched_field_id
+                    is_refusal = True
                 elif extraction_result is not None: # Valid answer extracted
                     field_value_to_save = extraction_result.strip()
                     await crud.save_onboarding_field(db, session_id, matched_field_id, field_value_to_save)
                     cb.onboarding_data[matched_field_id] = field_value_to_save
                     logger.info(f"Successfully extracted and updated field '{matched_field_id}'.")
                     processed_field_id = matched_field_id
-                
                 else: # Extraction returned None
                     logger.warning(f"No answer or refusal extracted for matched field '{matched_field_id}'. Treating as no match for state update.")
                     # processed_field_id remains None, extraction_result is None
+                    # Field will be automatically tracked as "unanswered" by the ContextBuilder._identify_unanswered_fields() method
             else:
                  logger.info(f"Message did not match any field (or scoring failed).")
                  # processed_field_id remains None, extraction_result is None
@@ -213,8 +211,8 @@ async def _process_buffered_messages(context: ContextTypes.DEFAULT_TYPE) -> None
         except Exception as e:
             logger.error(f"Error processing buffered message for user {user_id}, session {session_id}: {e}", exc_info=True)
             
-            # Jin-like error responses
-            jin_error_responses = [
+            # Jina-like error responses
+            jina_error_responses = [
                 "ah, something's not working right with what you said. can you try that differently?",
                 "hmm, couldn't process that properly. mind rephrasing?",
                 "oops, got confused with that message. try saying it another way?",
@@ -222,7 +220,7 @@ async def _process_buffered_messages(context: ContextTypes.DEFAULT_TYPE) -> None
                 "i'm having trouble understanding that. could you try explaining it differently?"
             ]
             import random
-            final_response_text = random.choice(jin_error_responses)
+            final_response_text = random.choice(jina_error_responses)
             
             try:
                 # Try saving error response to DB
@@ -505,7 +503,7 @@ async def _buffer_and_schedule_processing(message_text: str, update: Update, con
     logger.debug(f"Scheduled processing job: {new_job.name} for chat {chat_id}")
 
 async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Handle errors caused by Updates in a Jin-like way."""
+    """Handle errors caused by Updates in a Jina-like way."""
     logger.error(f"Update {update} caused error {context.error}", exc_info=context.error)
     
     # Get chat_id and user_id where available
@@ -519,8 +517,8 @@ async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE) -> N
     
     logger.info(f"Handling error for chat_id: {chat_id}, user_id: {user_id}")
     
-    # Define Jin-like error responses
-    jin_error_responses = [
+    # Define Jina-like error responses
+    jina_error_responses = [
         "ah, something's not working right on my end. let me try to fix it quick",
         "oops, hit a snag. give me a sec to sort this out",
         "something unexpected happened, let me reset real quick",
@@ -529,9 +527,9 @@ async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE) -> N
         "hold up, something's not connecting right. i'll get it fixed"
     ]
     
-    # Select a random Jin-like error message
+    # Select a random Jina-like error message
     import random
-    error_message = random.choice(jin_error_responses)
+    error_message = random.choice(jina_error_responses)
     
     # For command handlers, add a specific instruction
     if hasattr(context, 'error') and "Command" in str(context.error):
@@ -541,7 +539,7 @@ async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE) -> N
     if chat_id:
         try:
             await context.bot.send_message(chat_id=chat_id, text=error_message)
-            logger.info(f"Sent Jin-like error message to chat {chat_id}")
+            logger.info(f"Sent Jina-like error message to chat {chat_id}")
         except Exception as e:
             logger.error(f"Failed to send error message to chat {chat_id}: {e}")
 

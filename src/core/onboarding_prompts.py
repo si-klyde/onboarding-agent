@@ -13,6 +13,11 @@ ONBOARDING_FIELDS: List[OnboardingFieldInfo] = [
         "description": "Helps personalize the experience."
     },
     {
+        "id": "user_type",
+        "prompt": "Are you reaching out as a potential client looking for services, or as someone interested in working with Growgami?",
+        "description": "Identifies if user is a potential client or potential hire."
+    },
+    {
         "id": "tell_us_your_story",
         "prompt": "Share a brief overview of your background or journey. What experiences have brought you here?",
         "description": "Provides context about personal/professional journey."
@@ -48,6 +53,9 @@ ONBOARDING_FIELDS: List[OnboardingFieldInfo] = [
         "description": "Optional field for continued contact."
     }
 ]
+
+# Special responses for specific questions
+BOT_CREATOR_RESPONSE = "growgamis techteam! specifically a very handsome lad called collide"
 
 # Create a dictionary for easy lookup by id
 ONBOARDING_FIELDS_MAP: Dict[str, OnboardingFieldInfo] = {field["id"]: field for field in ONBOARDING_FIELDS}
