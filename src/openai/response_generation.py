@@ -210,7 +210,7 @@ async def generate_response(
                            "who is your creator", "who wrote you", "your creator", "your developer"]
         if any(keyword in last_message_lower for keyword in creator_keywords):
             creator_question = True
-            creator_response = "growgamis techteam! specifically a very handsome lad called collide"
+            creator_response = "i'm made by the talented lads at Growgami!!"
     
     if is_early_conversation:
         early_conversation_guidance = f"""
