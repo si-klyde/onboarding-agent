@@ -38,6 +38,12 @@ from ..openai.query_refinement import create_first_principle_query
 MESSAGE_BUFFER_DELAY = 8.0  # Increased from default to allow more time for consecutive messages
 PROCESSING_STATE_KEY = 'is_processing'  # Key for tracking processing state
 
+def clean_message_text(text: str) -> str:
+    """Cleans message text by removing XML-like tags to prevent injection."""
+    import re
+    # Remove any tags like <word> or </word> where word contains letters
+    return re.sub(r'<\/?[a-zA-Z]+>', '', text)
+
 # --- Job Queue Callback ---
 async def _process_buffered_messages(context: ContextTypes.DEFAULT_TYPE) -> None:
     """Processes messages buffered for a specific chat after a delay."""
@@ -364,7 +370,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         logger.warning("handle_message received non-text message, ignoring.")
         return 
     
-    message_text = update.message.text
+    message_text = clean_message_text(update.message.text)
     
     # Check if this message is a reply to a specific message
     is_reply_to_bot = False
@@ -415,8 +421,6 @@ async def handle_voice(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         openai_client = get_openai_client()
         if not openai_client:
              logger.error("OpenAI client not available for transcription.")
-             # Maybe inform the user?
-             # await update.message.reply_text("Sorry, I can't process voice messages right now.")
              return
 
         # Call OpenAI Whisper API
@@ -426,7 +430,7 @@ async def handle_voice(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
             response_format="text" # Request plain text
         )
         
-        transcribed_text = transcript # Since response_format is text
+        transcribed_text = clean_message_text(transcript) # Clean the transcribed text
         logger.info(f"Transcription result: '{transcribed_text[:100]}...'")
 
         if transcribed_text and isinstance(transcribed_text, str) and transcribed_text.strip():
@@ -434,13 +438,9 @@ async def handle_voice(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
             await _buffer_and_schedule_processing(transcribed_text.strip(), update, context)
         else:
             logger.warning("Transcription returned empty or invalid text.")
-            # Optionally inform user?
-            # await update.message.reply_text("Sorry, I couldn't understand the audio.")
 
     except Exception as e:
         logger.error(f"Error handling voice message: {e}", exc_info=True)
-        # Optionally inform user?
-        # await update.message.reply_text("Sorry, there was an error processing your voice message.")
 
 async def _buffer_and_schedule_processing(message_text: str, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Common logic to buffer text and schedule the processing job."""
